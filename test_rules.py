@@ -187,6 +187,66 @@ assert "this test round failed" in seen[-1] and c["todo"]["s1"] == "remedial", "
 # predictions reach the tutor as context only
 x = {"title": "T", "predict": "What happens?", "prediction": "it doubles", "body": "b"}
 assert "it doubles" in app.slide_text(x) and app.slide_text({**x, "prediction": ""}) == "## T\nb"
+# placement check: path-order walk, a missed basic zeroes what builds on it, guesses count as not known
+def pcourse(n=4):
+    c = course()
+    c["map"]["subskills"] = [{"id": f"s{i}", "name": f"s{i}", "group": "g", "description": "", "key_points": [],
+                              "sections": ["x1"], "prerequisites": [f"s{i-1}"] if i > 1 else [], "chapter": "c1",
+                              "pages": [], "figure_pages": []} for i in range(1, n + 1)]
+    for i in range(1, n + 1): c["levels"][f"s{i}"] = 0; c["evidence"][f"s{i}"] = []; c["mark"][f"s{i}"] = 0
+    c["phase"] = "diagnostic"
+    qs = [{"key": f"s{i}:{d}", "question": "q", "options": ["a", "b"], "correct": 0, "why": "w"} for i in range(1, n + 1) for d in ("basic", "deep")]
+    return c, {"chapter": "c1", "qs": qs, "answers": {}, "done": False}
+c, pr = pcourse(); ev = []
+assert app.probe_next(c, pr) == "s1:basic"
+app.probe_answer(c, pr, "s1:basic", 0, "sure", ev); assert app.probe_next(c, pr) == "s2:basic", "all basic questions first"
+app.probe_answer(c, pr, "s2:basic", 1, None, ev)
+assert app.probe_next(c, pr) == "s1:deep", "s2 missed: s3, s4 build on it and aren't asked; then deep questions"
+app.probe_answer(c, pr, "s1:deep", 0, None, ev)
+assert pr["done"] and c["phase"] == "teaching"
+assert c["levels"] == {"s1": 3, "s2": 0, "s3": 0, "s4": 0} and c["focus"] == "s1" and app.stage(c) == "test" and c["todo"]["s1"] is None and c["todo"]["s2"] == "new"
+assert all(not e["unprompted"] for e in c["evidence"]["s1"]), "clicks are never unaided recall"
+assert all(c["mark"][x] == len(c["evidence"][x]) for x in c["levels"]), "placement answers don't count toward a later raise"
+c, pr = pcourse(); ev = []
+app.probe_answer(c, pr, "s1:basic", 0, "guess", ev)
+assert app.probe_levels(c, pr)["s1"] == 0 and c["evidence"]["s1"][-1]["verdict"] == "correct", "a right guess places at 0 but is logged as right"
+app.apply_grade(c, g(), ev); assert c["levels"]["s1"] == 0, "the logged right guess + one real answer is not two"
+c, pr = pcourse(8); ev = []
+c["map"]["subskills"] = [{**x, "prerequisites": []} for x in c["map"]["subskills"]]
+while not pr["done"]: app.probe_answer(c, pr, app.probe_next(c, pr), 0, None, ev)
+assert len(pr["answers"]) == app.PROBE_MAX and all(f"s{i}:basic" in pr["answers"] for i in range(1, 9)), "every topic gets its basic question"
+assert c["levels"]["s1"] == 3 and c["levels"]["s8"] == 2, "deep question not reached: placed at 2, not 0"
+
+c, pr = pcourse(2); ev = []
+pr["qs"] = [q for q in pr["qs"] if q["key"].endswith("basic")]; pr["deep"] = "pending"
+c["map"]["subskills"] = [{**x, "prerequisites": []} for x in c["map"]["subskills"]]
+app.probe_answer(c, pr, "s1:basic", 0, None, ev); app.probe_answer(c, pr, "s2:basic", 1, None, ev)
+assert not pr["done"] and app.probe_view(c, pr).get("waiting"), "deep questions still being written: wait, don't finish"
+pr["deep"] = "ready"; assert app.probe_next(c, pr) is None and app.probe_levels(c, pr, final=True)["s1"] == 2, "no deep question came: basic right -> 2"
+
+# mixed practice: pool, ladder, help marks every target, misses don't trigger remedial slides
+c = course(); c["levels"] = {"s1": 4, "s2": 4}; c["todo"] = {"s1": None, "s2": None}
+assert app.practice_pool(c) == [], "no evidence yet: nothing to practise"
+for x in ("s1", "s2"): c["evidence"][x].append({**g(x), "ts": 1.0})
+assert app.practice_pool(c) == ["s1", "s2"]
+c["phase"] = "final"; assert app.practice_pool(c) == [], "no practice during a final"; c["phase"] = "teaching"
+p = {"level": 0}
+app.practice_step(p, ["correct"], "sure", False); assert p["level"] == 1
+app.practice_step(p, ["correct"], "fairly", False); app.practice_step(p, ["correct"], None, True); assert p["level"] == 1, "unsure or helped solves hold"
+app.practice_step(p, ["correct", "incorrect"], None, False); assert p["level"] == 0
+app.practice_step(p, ["incorrect"], None, False); assert p["level"] == 0
+c["round"] = {"s1": 0, "s2": 0}; c["focus"] = "s1"; c["phase"] = "complete"; c["chapters"][0]["done"] = True
+fake(); app.turn(c, "", "practice")
+assert app.practice_targets(c, 1, ["s1"]) == ["s2"] and app.practice_targets(c, 2, ["s1"]) == ["s2", "s1"], "just-practised topics go last"
+assert c["practice"]["targets"] == ["s1"] and app.stage(c) == "practice" and "MIXED PRACTICE" in seen[-1] and "Grade nothing" in seen[-1]
+c["practice"]["level"] = 2  # two ideas
+fake("incorrect"); app.turn(c, "wrong")
+assert "ONE grade per idea" in seen[-1] and c["practice"]["level"] == 1 and c["todo"]["s1"] is None, "a practice miss steps down, no remedial slides"
+c["practice"]["targets"] = ["s1", "s2"]
+fake(); app.turn(c, "", "hint")
+assert c["told"].get("s1") and c["told"].get("s2") and c["practice"]["helped"], "a hint makes every target prompted"
+fake(); app.turn(c, "", "review"); assert "practice" not in c, "another mode ends practice"
+c["goal"] = "exam"; assert "pass an exam" in app.state_block(c, None)
 app.call, app.load_doc, app.related = real
 
 # budget: a request that could exceed the monthly cap is refused before it is sent
@@ -207,6 +267,6 @@ def closed(sc):
             assert sc["additionalProperties"] is False and set(sc["required"]) == set(sc["properties"])
         for v in sc.values(): closed(v)
     elif isinstance(sc, list): [closed(x) for x in sc]
-for M in (app.Deck, app.TutorTurn, app.PartMap, app.Lesson, app.Answer): closed(app.strict_schema(M.model_json_schema()))
+for M in (app.Deck, app.TutorTurn, app.PartMap, app.Lesson, app.Answer, app.Probe): closed(app.strict_schema(M.model_json_schema()))
 assert "title" in app.strict_schema(app.Deck.model_json_schema())["$defs"]["Slide"]["properties"]
 print("all rule checks passed")

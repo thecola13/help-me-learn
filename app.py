@@ -137,6 +137,18 @@ class Deck(BaseModel):
     slides: list[Slide]
 
 
+class ProbeQ(BaseModel):
+    subskill_id: str
+    depth: Literal["basic", "deep"]
+    question: str
+    options: list[str]
+    why: str
+
+
+class Probe(BaseModel):
+    questions: list[ProbeQ]
+
+
 class Lesson(BaseModel):
     markdown: str
     visual: str
@@ -465,6 +477,7 @@ def start_expand(c, chid):
             if m and c2.get("switch_to") == chid: activate(c2, chid)
             if m: snapshot(c2)
             save(c2)
+        if m and c2["chapter"] == chid: prefetch_probe(cid)
     threading.Thread(target=work, daemon=True).start()
 
 
@@ -620,6 +633,7 @@ def stage(c):
     ph = c["phase"]
     if ph == "diagnostic": return "assess"
     if ph == "final": return "final"
+    if c.get("practice"): return "practice"
     if c.get("reviewing"): return "review"
     if c["focus"] and deck_todo(c, c["focus"]): return "learn"
     return "done" if ph == "complete" else "test"
@@ -643,7 +657,7 @@ def would_reach_target(c, sid):
 
 def after_test(c):
     """End of a graded test answer: move on when the topic is at target, re-explain when the round failed."""
-    if c["phase"] != "teaching" or c.get("reviewing") or not c["focus"]: return
+    if c["phase"] != "teaching" or c.get("reviewing") or c.get("practice") or not c["focus"]: return
     f = c["focus"]
     if c["levels"][f] >= c["target"]:
         c["focus"] = next_focus(c) or f
@@ -676,6 +690,101 @@ def advance_phase(c, events):
                     c.setdefault("todo", {})[i] = "remedial"
                 c["phase"] = "teaching"; c["focus"] = next_focus(c) or c["focus"]
                 events.append({"phase": "teaching"})
+
+
+def place(c, levels, events):
+    """Diagnostic result -> levels (capped at 3: 4+ must be earned), teaching phase, slides for the weak topics."""
+    mine = {s["id"] for s in active(c)}
+    for sid, lv in levels.items():
+        if sid in mine: set_level(c, sid, min(lv, 3), "diagnostic placement", events)
+    c["phase"] = "teaching"; events.append({"phase": "teaching"})
+    c["focus"] = next_focus(c) or c["focus"]  # path order: the slides teach the first weak topic
+    for sid in mine:
+        c.setdefault("todo", {})[sid] = None if c["levels"][sid] >= SKIP_SLIDES else "new"
+        c.setdefault("round", {})[sid] = len(c["evidence"][sid])
+        c["mark"][sid] = len(c["evidence"][sid])  # levels are earned after placement: diagnostic answers don't count
+
+
+# ---- placement check: multiple choice, graded in code. First a basic question per topic in path order (a missed
+# one places everything that builds on it at 0 without asking), then deeper ones for the topics answered right.
+PROBE_MAX = 10  # questions per part; parts have 3-8 topics, so every basic question fits
+GOALS = {"exam": "pass an exam on it: precise definitions, standard problem types, working quickly",
+         "deep": "understand it deeply: why things are true, how the ideas connect, intuition",
+         "use": "use it in practice: applying it to real cases, judging when it applies"}
+
+
+def probe_levels(c, pr, final=False):
+    """sid -> placement level (None = still to ask). basic wrong 0, deep wrong 1, deep not asked 2, deep right 3.
+    final: the check is over, so unasked questions settle (basic never asked -> 0, deep never asked -> 2)."""
+    out, made = {}, {q["key"] for q in pr["qs"]}
+    for s in active(c):
+        sid = s["id"]; a = pr["answers"]
+        if any(out.get(p) == 0 for p in s["prerequisites"]): out[sid] = 0; continue
+        b, d = a.get(f"{sid}:basic"), a.get(f"{sid}:deep")
+        if f"{sid}:basic" not in made: out[sid] = 0  # no question made for it: teach it
+        elif b is None: out[sid] = 0 if final else None
+        elif not b: out[sid] = 0
+        elif f"{sid}:deep" not in made: out[sid] = None if pr.get("deep") == "pending" and not final else 2
+        elif d is None: out[sid] = 2 if final else None
+        else: out[sid] = 3 if d else 1
+    return out
+
+
+def probe_next(c, pr):
+    """Key of the next question to ask, or None when placement is done (or the cap is reached)."""
+    if len(pr["answers"]) >= PROBE_MAX: return None
+    lv = probe_levels(c, pr)
+    todo = [s["id"] for s in active(c) if lv[s["id"]] is None]
+    return next((f"{x}:basic" for x in todo if f"{x}:basic" not in pr["answers"]), None) or \
+        next((f"{x}:deep" for x in todo), None)
+
+
+def probe_answer(c, pr, key, choice, confidence, events):
+    """Grade one click. A right answer marked Guessing counts as not known. Untested topics at the cap start at 0."""
+    q = next(q for q in pr["qs"] if q["key"] == key)
+    right = choice == q["correct"] and confidence != "guess"
+    pr["answers"][key] = right
+    sid = key.split(":")[0]
+    c["evidence"][sid].append({"subskill_id": sid, "verdict": "correct" if choice == q["correct"] else "incorrect",
+                               "unprompted": False, "kind": "diagnostic", "proposed_level": 0, "note": q["why"],
+                               "review": False, "confidence": confidence, "probe": True, "ts": time.time()})
+    probe_finish(c, pr, events)
+    return right, q["correct"]
+
+
+def probe_finish(c, pr, events):
+    """Nothing left to ask: place every topic of the part."""
+    if pr["done"] or probe_next(c, pr) is not None: return False
+    place(c, probe_levels(c, pr, final=True), events); pr["done"] = True
+    advance_phase(c, events); snapshot(c)
+    return True
+
+
+# ---- mixed practice: problems that combine 1-3 learned topics, in familiar or new settings, adapted in code
+PRACTICE_LADDER = [(1, 0), (1, 1), (2, 0), (2, 1), (3, 0), (3, 1)]  # (ideas combined, new setting?)
+
+
+def practice_pool(c):
+    """Topics that can be mixed in: at the target level, nothing left to teach, outside a final assessment."""
+    if c["phase"] not in ("teaching", "complete"): return []
+    return [s["id"] for s in c["map"]["subskills"]
+            if c["levels"][s["id"]] >= c["target"] and c["evidence"][s["id"]] and not deck_todo(c, s["id"])]
+
+
+def practice_targets(c, k, avoid=()):
+    """Due topics first, then least recently answered; the last problem's topics go to the back of the queue."""
+    pool = practice_pool(c); due = [d for d in due_topics(c) if d in pool]
+    rest = sorted((x for x in pool if x not in due), key=lambda x: c["evidence"][x][-1]["ts"])  # least recent first
+    order = due + rest
+    return ([x for x in order if x not in avoid] + [x for x in order if x in avoid])[:k]
+
+
+def practice_step(p, verdicts, confidence, helped):
+    """One rung up the ladder after a clean, confident solve; one down after a miss. Hints and guesses hold."""
+    if not verdicts: return
+    if any(v == "incorrect" for v in verdicts): p["level"] = max(p["level"] - 1, 0)
+    elif all(v == "correct" for v in verdicts) and not helped and confidence not in ("guess", "fairly"):
+        p["level"] = min(p["level"] + 1, len(PRACTICE_LADDER) - 1)
 
 
 def activate(c, chid):
@@ -820,6 +929,24 @@ def instruction(c, command):
                 f"done: {bool(c['integrative'])}. Ask the integrative problem last. If the learner just answered the "
                 "integrative problem, say the assessment is complete without stating any levels or pass/fail (the "
                 "app computes and shows them) and ask nothing else.")
+    if c.get("practice"):
+        pr = c["practice"]; prev = pr.get("targets") or []
+        if command == "harder": pr["level"] = min(pr["level"] + 2, len(PRACTICE_LADDER) - 1)
+        if command == "easier": pr["level"] = max(pr["level"] - 2, 0)
+        k, novel = PRACTICE_LADDER[pr["level"]]
+        tg = practice_targets(c, k, prev); pr["next"] = tg
+        names = lambda ids: "; ".join(f"{i} '{sub(c, i)['name']}'" for i in ids)
+        grade = (f"If the learner's message contains an answer, grade it: ONE grade per idea the problem needed "
+                 f"({names(prev)}), each on whether THAT idea was recalled and used correctly, and give 1-3 sentences "
+                 "of feedback: what was right and, if something was off, the step that was off and the right idea. "
+                 if prev and command not in ("practice", "harder", "easier") else "Grade nothing. ")
+        setting = ("a setting like the document's own examples" if not novel else
+                   "a NEW setting or example the document doesn't use, so the learner has to recognise which ideas apply")
+        return (f"MIXED PRACTICE. {grade}Then pose ONE new problem that can only be solved by recalling and using "
+                f"{'these ideas together' if len(tg) > 1 else 'this idea'}: {names(tg)}. Use {setting}. Never name the "
+                "topics or say which ideas apply: recognising them is part of the exercise. Solvable in a few minutes "
+                "of thinking, answered in words or short math. No visual, no hints. "
+                f"Set question_subskill_id={tg[0] if tg else ''} and question_kind={'integrative' if len(tg) > 1 else 'application'}.")
     if c.get("reviewing"):
         p = c.get("pending") or {}
         due = due_topics(c); nxt = [d for d in due if d != p.get("sid")]
@@ -861,7 +988,8 @@ def instruction(c, command):
         else:
             parts.append("If this answer is NOT fully correct: do not reveal the right answer. In 1-2 sentences say "
                          "which step or claim is off and give the smallest nudge that lets them fix it, then ask them "
-                         "to try the SAME question again (same question_kind).")
+                         "to try the SAME question again (same question_kind). The grade's note must not give the "
+                         "answer away either.")
         if would_reach_target(c, f):
             parts.append("If this answer IS fully correct, the topic is done: confirm in one sentence, say the next "
                          "topic follows, and ask NO question (asks_question=false).")
@@ -886,7 +1014,8 @@ def state_block(c, command):
     diff = {-2: "much easier", -1: "easier", 0: "normal", 1: "harder", 2: "much harder"}[c["difficulty"]]
     p = c.get("pending") or {}
     mis = "; ".join(m["text"] for m in c["misconceptions"][-5:]) or "none"
-    return (f"<tutor_state>\nphase: {c['phase']} | target level: {c['target']} | difficulty: {diff}\n"
+    goal = f"learner's goal: {GOALS[c['goal']]}\n" if c.get("goal") in GOALS else ""
+    return (f"<tutor_state>\n{goal}phase: {c['phase']} | target level: {c['target']} | difficulty: {diff}\n"
             f"current part skill map:\n" + "\n".join(rows) +
             f"\ncurrent focus: {c['focus']}\nlast question tested: {p.get('sid')} ({p.get('kind')})\n"
             f"consecutive failed attempts: {c['fail_streak']}\nrecent misconceptions: {mis}\n"
@@ -917,11 +1046,15 @@ def related(c, doc, query, focus_sections=()):
 def turn(c, text, command=None, confidence=None):
     events = []
     c["hints"] = c.get("hints", 0) + 1 if command == "hint" else 0
-    if command in ("harder", "easier"):
+    if command in ("harder", "easier") and not c.get("practice"):  # in practice they move the practice ladder
         c["difficulty"] = max(-2, min(2, c["difficulty"] + (1 if command == "harder" else -1)))
     c.pop("_review", None)
     if command == "review" and c["phase"] in ("teaching", "complete"): c["reviewing"] = True
     elif command and command != "hint": c["reviewing"] = False  # a hint keeps the review going
+    if command == "practice":
+        c["practice"] = {"level": 0, "targets": [], "helped": False}; c["reviewing"] = False
+        for x in practice_pool(c): c["told"].pop(x, None)  # help given on earlier questions doesn't carry over
+    elif command and command not in ("hint", "just tell me", "harder", "easier"): c.pop("practice", None)
     if command == "check" and c["focus"]: start_round(c, c["focus"])
     learner = text.strip() or {"review": "(start a review of due topics)", "check": "(finished the slides: test me)",
                                "next": "(next question)","start": "(session start)", "harder": "harder", "easier": "easier",
@@ -929,12 +1062,15 @@ def turn(c, text, command=None, confidence=None):
                                "after final": "(final assessment finished)", "hint": "(hint, please)"}.get(command, "")
     doc = load_doc(c["id"])
     f = sub(c, c["focus"])
-    reviewing = c.get("reviewing", False)
+    practicing = bool(c.get("practice"))
+    reviewing = c.get("reviewing", False) or practicing  # both work from earlier topics, not the current part
     state = state_block(c, command)  # sets c["_review"] when the closing question is a review
     # ground the review: the source of the topic being asked and of the one just answered
     grounding = {x for x in (c.get("_review"), (c.get("pending") or {}).get("sid")) if x}
+    if practicing: grounding = set(c["practice"].get("targets", [])) | set(c["practice"].get("next", []))
     grounding = {x for x in grounding if reviewing or sub(c, x)["chapter"] != c["chapter"]}
-    extra = "".join(f"<review_topic_source topic=\"{sub(c, x)['name']}\">\n{subskill_text(doc, sub(c, x), 6000)}\n"
+    cap = 3000 if practicing else 6000  # ponytail: up to 6 sources in practice, so each is trimmed
+    extra = "".join(f"<review_topic_source topic=\"{sub(c, x)['name']}\">\n{subskill_text(doc, sub(c, x), cap)}\n"
                     "</review_topic_source>\n" for x in sorted(grounding))
     shown = [d for k, d in c.get("decks", {}).items() if k.split(":")[0] == c["focus"]][-2:]
     if shown and not reviewing:
@@ -947,16 +1083,19 @@ def turn(c, text, command=None, confidence=None):
     msgs = history + [{"role": "user", "content": extra + state + f"\n{tag}\n{learner}\n</learner>"}]
     system = system_blocks(c, doc)
     if reviewing: system = system[:1]  # review turns don't need (or pay to cache) the current part's text
-    t = call(SONNET, TutorTurn, system, msgs, "review turn" if reviewing else "tutor turn", c["id"])
+    t = call(SONNET, TutorTurn, system, msgs, "practice turn" if practicing else "review turn" if reviewing else "tutor turn", c["id"])
 
     old_pending = c.get("pending"); old_q = (old_pending or {}).get("sid")
-    if command == "just tell me":
-        if old_q: c["told"][old_q] = True
-        c["fail_streak"] = 0
-    elif command == "hint":
-        if old_q: c["told"][old_q] = True  # the answer after a hint isn't unprompted
+    if command in ("just tell me", "hint"):
+        helped = {old_q} | (set(c["practice"].get("targets", [])) if practicing else set())
+        for x in helped - {None}: c["told"][x] = True  # the answer after help isn't unprompted
+        if practicing: c["practice"]["helped"] = True
+        if command == "just tell me": c["fail_streak"] = 0
     else:
         for g in t.grades: apply_grade(c, {**g.model_dump(), "confidence": confidence}, events)
+        if practicing and command is None:
+            pr = c["practice"]
+            practice_step(pr, [g.verdict for g in t.grades if g.subskill_id in pr["targets"]], confidence, pr["helped"])
         if command is None and old_q and stage(c) == "test" and any(g.subskill_id == old_q and g.verdict != "correct" for g in t.grades):
             c["told"][old_q] = True  # they got a nudge: the retry isn't unprompted
     if c["fail_streak"] >= 2 and old_q:  # second miss in a row: the tutor was told to explain directly this turn
@@ -974,17 +1113,10 @@ def turn(c, text, command=None, confidence=None):
     mine = {s["id"] for s in active(c)}
     if c["phase"] == "diagnostic":
         if t.placements:
-            for p in t.placements:
-                if p.subskill_id in mine:
-                    set_level(c, p.subskill_id, min(p.level, 3), "diagnostic placement", events)  # 4+ must be earned
-            c["phase"] = "teaching"; events.append({"phase": "teaching"})
-            c["focus"] = next_focus(c) or c["focus"]  # path order: the slides teach the first weak topic
-            for sid in mine:
-                c.setdefault("todo", {})[sid] = None if c["levels"][sid] >= SKIP_SLIDES else "new"
-                c.setdefault("round", {})[sid] = len(c["evidence"][sid])
+            place(c, {p.subskill_id: p.level for p in t.placements}, events)
         else:
             c["diag_count"] += 1
-    elif t.focus_subskill_id in mine and command not in ("focus", "check", "next") and stage(c) != "test":
+    elif t.focus_subskill_id in mine and command not in ("focus", "check", "next") and stage(c) not in ("test", "practice"):
         c["focus"] = t.focus_subskill_id
     if t.grades and command != "just tell me": after_test(c)
     advance_phase(c, events)
@@ -994,6 +1126,12 @@ def turn(c, text, command=None, confidence=None):
     qsid = t.question_subskill_id if t.question_subskill_id in c["levels"] else c["focus"]
     if qsid != old_q or command == "focus" or any("phase" in e for e in events): c["fail_streak"] = 0
     c["pending"] = {"sid": qsid, "kind": t.question_kind, "review": c.get("_review") == qsid}
+    if c.get("practice"):
+        pr = c["practice"]
+        if command not in ("hint", "just tell me") and t.asks_question:
+            pr["targets"] = pr.get("next") or pr["targets"]; pr["helped"] = False
+        pr.pop("next", None)
+        if len(practice_pool(c)) < 2: c.pop("practice")
     if command == "hint" and old_pending: c["pending"] = old_pending  # same question, asked again
     if (not t.asks_question and command != "hint") or stage(c) == "learn": c["pending"] = None  # nothing open: slides or a button come next
     c.pop("_review", None)
@@ -1059,7 +1197,8 @@ def subskill_text(doc, s, cap):
 def make_lesson(c, sid):
     s = sub(c, sid)
     user = (f"Subskill: {s['name']}\n{s['description']}\nKey points: {s['key_points']}\nFigure pages available: "
-            f"{s['figure_pages']}\n\n<document_excerpt>\n{subskill_text(load_doc(c['id']), s, 80_000)}\n</document_excerpt>")
+            f"{s['figure_pages']}\n" + (f"Learner's goal: {GOALS[c['goal']]}\n" if c.get("goal") in GOALS else "") +
+            f"\n<document_excerpt>\n{subskill_text(load_doc(c['id']), s, 80_000)}\n</document_excerpt>")
     out = call(HAIKU, Lesson, LESSON_PROMPT, [{"role": "user", "content": user}], "lesson", c["id"], effort="low").model_dump()
     out["figure_pages"] = [p for p in out["figure_pages"] if p in s["figure_pages"] or p in s["pages"]][:4]
     if out["visual"].strip(): out["diagram_mermaid"] = ""
@@ -1100,7 +1239,8 @@ angle than before (new example or analogy, the document's own notation), and con
 def make_deck(c, sid, kind):
     s = sub(c, sid)
     user = (f"Topic: {s['name']}\n{s['description']}\nKey points: {s['key_points']}\nFigure pages available: "
-            f"{s['figure_pages']}\n\n<document_excerpt>\n{subskill_text(load_doc(c['id']), s, 40_000)}\n</document_excerpt>")
+            f"{s['figure_pages']}\n" + (f"Learner's goal: {GOALS[c['goal']]}\n" if c.get("goal") in GOALS else "") +
+            f"\n<document_excerpt>\n{subskill_text(load_doc(c['id']), s, 40_000)}\n</document_excerpt>")
     if kind == "remedial":
         ev = c["evidence"][sid]
         errs = [e["note"] for e in ev[-8:] if e["verdict"] != "correct" and e.get("note")]
@@ -1136,7 +1276,7 @@ app = FastAPI()
 
 
 def public(c, costs=None):
-    out = {k: v for k, v in c.items() if k not in ("chat",)}
+    out = {k: v for k, v in c.items() if k not in ("chat", "probe")}  # the probe holds the answer key
     out["chat"] = [{k: v for k, v in m.items() if k != "api"} for m in c["chat"]]
     out["overall"] = overall(c)
     out["cost"] = round((costs or course_costs())[c["id"]], 4)
@@ -1144,6 +1284,8 @@ def public(c, costs=None):
     out["next_chapter"] = next_chapter(c) if c["phase"] == "complete" else None
     out["due"] = due_topics(c)
     out["stage"] = stage(c)
+    out["practice_pool"] = len(practice_pool(c))
+    out["probe_on"] = probe_on(c)
     out["deck"] = deck_todo(c, c["focus"]) if c["focus"] else None
     out["schedule"] = {sid: memory(ev)[1] and (memory(ev)[1] - day(time.time())) for sid, ev in c["evidence"].items()}
     for ch in out["chapters"]:  # what opening a part costs: its text in, ~3k tokens out (Sonnet)
@@ -1200,6 +1342,7 @@ def create_course(files: list[UploadFile] = File(...)):
         if doc["kind"] == "pdf": upgrade_ocr(cid, first)
     except Exception:
         shutil.rmtree(d, ignore_errors=True); raise
+    prefetch_probe(cid)
     return public(c)
 
 
@@ -1231,8 +1374,15 @@ class TurnReq(BaseModel):
 def post_turn(cid: str, req: TurnReq):
     with LOCK:
         c = load(cid)
-        if req.command not in (None, "start", "harder", "easier", "just tell me", "focus", "after final", "review", "check", "next", "hint"):
+        if req.command not in (None, "start", "harder", "easier", "just tell me", "focus", "after final", "review", "check", "next", "hint", "practice", "end practice"):
             raise HTTPException(400, "unknown command")
+        if probe_on(c) and req.command != "focus":
+            raise HTTPException(409, "Finish the quick placement check on the Tutor tab first.")
+        if req.command == "end practice":  # no model call: back to where the learner was
+            if c.pop("practice", None): c["pending"] = None
+            save(c); return public(c)
+        if req.command == "practice" and len(practice_pool(c)) < 2:
+            raise HTTPException(400, "Mixed practice opens once two topics have reached your target level.")
         if req.command == "hint" and (c["phase"] in ("diagnostic", "final") or not c.get("pending")):
             raise HTTPException(400, "Hints aren't available here.")
         if req.command == "focus":
@@ -1259,7 +1409,8 @@ def open_chapter(cid: str, req: TurnReq):
             c["switch_to"] = req.chapter
             start_expand(c, req.chapter)
         save(c)
-        return public(c)
+    prefetch_probe(cid)
+    return public(c)
 
 
 @app.post("/api/courses/{cid}/target")
@@ -1407,6 +1558,159 @@ def deck(cid: str, sid: str):
     return {"key": key, "kind": kind, **c["decks"][key], "cost": round(course_costs()[cid], 4)}
 
 
+PROBE_PROMPT = """Write a quick multiple-choice placement check for ONE part of a document, to find where the
+learner's knowledge ends. For EVERY topic listed, write ONE question of the depth asked for:
+- depth "basic": recognises the core idea (what it is, what it's for).
+- depth "deep": uses or reasons with it (a small case, a consequence, why it works), not answerable by
+  recognising a phrase.
+Rules: exactly 4 options each, the FIRST one correct, the other three plausible mistakes a learner would actually
+make (no "all of the above", no joke options, similar length, each under 20 words). One short question each
+(LaTeX $...$ allowed, keep formulas small).
+why: one sentence explaining the correct answer. Be faithful to the document and its notation. subskill_id: the
+id given for the topic."""
+
+
+def probe_on(c):
+    """The multiple-choice placement check runs for parts whose old chat-style diagnostic never started."""
+    pr = c.get("probe") or {}
+    return c["phase"] == "diagnostic" and bool(c["chapter"]) and (
+        c["chapter"] not in c["started"] or (pr.get("chapter") == c["chapter"] and not pr.get("done")))
+
+
+def probe_questions(c, depth):
+    """One Haiku call writing one question of this depth per topic of the current part, options shuffled."""
+    import random
+    doc = load_doc(c["id"]); ss = active(c)
+    goal = f"Learner's goal: {GOALS[c['goal']]}\n\n" if c.get("goal") in GOALS else ""
+    user = f"Depth to write: {depth}\n\n" + goal + "\n\n".join(
+        f"TOPIC {s['id']}: {s['name']}\n{s['description']}\nKey points: {s['key_points']}\n"
+        f"<excerpt>\n{subskill_text(doc, s, 4000)}\n</excerpt>" for s in ss)
+    t = call(DECK_MODEL, Probe, PROBE_PROMPT, [{"role": "user", "content": user}], "placement check", c["id"],
+             max_tokens=4000, effort="low")
+    ids, qs = {s["id"] for s in ss}, []
+    for q in t.questions:
+        key = f"{q.subskill_id}:{depth}"
+        if q.subskill_id not in ids or len(q.options) < 2 or any(x["key"] == key for x in qs): continue
+        order = list(range(len(q.options))); random.shuffle(order)  # the model puts the right one first
+        qs.append({"key": key, "question": q.question, "options": [q.options[i] for i in order],
+                   "correct": order.index(0), "why": q.why})
+    return qs
+
+
+def make_probe(c):
+    """The basic questions now (they start the check); the deep ones are written in the background by fill_deep."""
+    qs = probe_questions(c, "basic")
+    if not qs: raise HTTPException(502, "Couldn't write the placement questions; try again.")
+    return {"chapter": c["chapter"], "qs": qs, "answers": {}, "done": False, "deep": "pending"}
+
+
+DEEP_JOBS = {}  # (cid, chapter) -> thread writing the deep questions
+
+
+def fill_deep(cid, chid):
+    """Write the deep questions while the learner answers the basic ones (~30 s of Haiku through the CLI)."""
+    key = (cid, chid)
+    if key in DEEP_JOBS: return
+
+    def work():
+        try: qs = probe_questions(load(cid), "deep")
+        except Exception as e: qs = []; print("deep placement questions failed:", e)  # basic-right topics start at 2
+        with LOCK:
+            try:
+                c = load(cid); pr = c.get("probe") or {}
+                if pr.get("chapter") == chid and pr.get("deep") == "pending":
+                    pr["qs"] += qs; pr["deep"] = "ready"; save(c)
+            finally: DEEP_JOBS.pop(key, None)
+    DEEP_JOBS[key] = t = threading.Thread(target=work, daemon=True); t.start()
+
+
+PROBE_JOBS = {}  # (cid, chapter) -> thread writing that part's questions
+
+
+def prefetch_probe(cid):
+    """Write a part's placement questions in the background as soon as it is current (~15 s of Haiku), so the
+    first question is ready when the learner gets there. get_probe waits for a job already running."""
+    c = load(cid)
+    key = (cid, c["chapter"])
+    if not probe_on(c) or (c.get("probe") or {}).get("chapter") == c["chapter"] or key in PROBE_JOBS: return
+
+    def work():
+        try:
+            pr = make_probe(c)
+            with LOCK:
+                c2 = load(cid)
+                if probe_on(c2) and c2["chapter"] == pr["chapter"] and (c2.get("probe") or {}).get("chapter") != pr["chapter"]:
+                    c2["probe"] = pr; save(c2); fill_deep(cid, pr["chapter"])
+        except Exception as e: print("placement prefetch failed:", e)  # get_probe will try again
+        finally: PROBE_JOBS.pop(key, None)
+    PROBE_JOBS[key] = t = threading.Thread(target=work, daemon=True); t.start()
+
+
+def probe_view(c, pr):
+    key = None if pr["done"] else probe_next(c, pr)
+    q = next((x for x in pr["qs"] if x["key"] == key), None)
+    out = {"done": pr["done"], "asked": len(pr["answers"]), "max": PROBE_MAX, "goal": c.get("goal")}
+    if q: out["q"] = {"key": q["key"], "question": q["question"], "options": q["options"]}
+    elif key: out["waiting"] = True  # the next one is a deep question still being written
+    if pr["done"]: out["levels"] = {s["id"]: c["levels"][s["id"]] for s in active(c)}
+    return out
+
+
+@app.get("/api/courses/{cid}/probe")
+def get_probe(cid: str):
+    c = load(cid)
+    if not probe_on(c): raise HTTPException(409, "No placement check right now.")
+    if (job := PROBE_JOBS.get((cid, c["chapter"]))): job.join(180); c = load(cid)  # prefetch already running
+    pr = c.get("probe") or {}
+    if pr.get("chapter") == c["chapter"] and pr.get("deep") == "pending" and probe_view(c, pr).get("waiting"):
+        fill_deep(cid, c["chapter"])  # no-op if it's running; restarts it after a server restart
+        if (job := DEEP_JOBS.get((cid, c["chapter"]))): job.join(180)
+        with LOCK:  # the deep questions are in (or failed): finish if nothing is left to ask
+            c = load(cid)
+            if probe_finish(c, c["probe"], []): save(c)
+        if c["probe"].get("done"): return {**probe_view(c, c["probe"]), "course": public(c), "cost": round(course_costs()[cid], 4)}
+    if (c.get("probe") or {}).get("chapter") != c["chapter"]:
+        pr = make_probe(c)  # model call outside the lock
+        with LOCK:
+            c = load(cid)
+            if (c.get("probe") or {}).get("chapter") != c["chapter"]:
+                c["probe"] = pr
+                if c["chapter"] not in c["started"]: c["started"].append(c["chapter"])
+                save(c); fill_deep(cid, c["chapter"])
+    return {**probe_view(c, c["probe"]), "cost": round(course_costs()[cid], 4)}
+
+
+class ProbeReq(BaseModel):
+    key: str
+    choice: int  # -1 = I don't know
+    confidence: Literal["guess", "fairly", "sure"] | None = None
+
+
+@app.post("/api/courses/{cid}/probe")
+def answer_probe(cid: str, req: ProbeReq):
+    with LOCK:
+        c = load(cid); pr = c.get("probe") or {}
+        if not probe_on(c) or pr.get("chapter") != c["chapter"] or req.key != probe_next(c, pr) or \
+                not any(q["key"] == req.key for q in pr["qs"]):
+            raise HTTPException(409, "That question isn't open any more.")
+        events = []
+        right, correct = probe_answer(c, pr, req.key, req.choice, req.confidence, events)
+        why = next(q["why"] for q in pr["qs"] if q["key"] == req.key)
+        save(c)
+        return {"right": right, "correct": correct, "why": why, **probe_view(c, pr), "course": public(c)}
+
+
+class GoalReq(BaseModel):
+    goal: Literal["exam", "deep", "use", ""]
+
+
+@app.post("/api/courses/{cid}/goal")
+def set_goal(cid: str, req: GoalReq):
+    with LOCK:
+        c = load(cid); c["goal"] = req.goal; save(c)
+        return public(c)
+
+
 class PredictReq(BaseModel):
     deck: str
     slide: int
@@ -1442,7 +1746,7 @@ def set_focus(cid: str, req: FocusReq):
         if c["phase"] == "diagnostic": c["phase"] = "teaching"  # skipping the diagnostic: everything starts at 0
         if ch not in c["started"]: c["started"].append(ch)
         if c["phase"] in ("teaching", "complete"):
-            c["focus"] = req.sid; c["reviewing"] = False; c["pending"] = None
+            c["focus"] = req.sid; c["reviewing"] = False; c["pending"] = None; c.pop("practice", None)
             c.setdefault("todo", {})[req.sid] = deck_todo(c, req.sid) or "new"
         save(c)
         return public(c)

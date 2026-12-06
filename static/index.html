@@ -114,6 +114,9 @@ pre.ascii{font:13px/1.35 ui-monospace,Menlo,monospace;background:var(--bg);paddi
 .cmds button{font-size:13px;padding:4px 10px}
 .conf{display:inline-flex;align-items:center;gap:4px;margin-left:auto;font-size:13px}.conf label{display:inline-flex;align-items:center;gap:3px;padding:3px 8px;border:1px solid var(--line);border-radius:999px;cursor:pointer}
 .conf input{margin:0}.conf label:has(input:checked){border-color:var(--accent);background:var(--accent-soft);color:var(--accent)}
+.opts{display:grid;gap:8px;margin-top:12px}.opts button{text-align:left;padding:10px 14px;font-size:15px}
+.opts button.right{border-color:var(--good);background:color-mix(in srgb,var(--good) 12%,transparent)}.opts button.wrong{border-color:var(--bad);background:color-mix(in srgb,var(--bad) 10%,transparent)}
+.opts button:disabled{opacity:1;cursor:default}.pnote{margin-top:12px;padding:8px 12px;border-left:3px solid var(--bad);font-size:.95em}.pnote.ok{border-color:var(--good)}
 .pred{font-size:.9em;color:var(--ink2);border-left:3px solid var(--accent);padding:2px 10px;margin:0 0 10px}
 .slide textarea.predin{width:100%;min-height:96px;margin-top:14px;font:inherit;font-size:16px}
 .row{display:flex;gap:8px;align-items:flex-end}
@@ -174,7 +177,7 @@ textarea{overflow-y:hidden}
 .slide.withvis .vis{align-self:stretch}  /* the column is the slide's height; anything taller scrolls inside it, never clipped */
 .slide .vis .scene{min-width:0}
 .slide .vis img{max-height:100%;max-width:100%;object-fit:contain;border:1px solid var(--line);border-radius:6px;background:#fff;cursor:zoom-in}
-.slide .kicker{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--accent);font-weight:600;margin-bottom:6px}
+.slide .kicker,.screen.card > .kicker{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--accent);font-weight:600;margin-bottom:6px}
 .slidenav{display:flex;align-items:center;gap:10px;max-width:900px;width:100%;margin:10px auto 0}
 .slidenav .dots{flex:1;display:flex;gap:6px;justify-content:center}
 .slidenav .dots{gap:0}
@@ -430,7 +433,7 @@ async function openCourse(id, fresh = false) {
   $("#home").hidden = true; $("#course").hidden = false; $("#settings").hidden = true;
   showTab("stage"); render(); maybeStart();
 }
-function maybeStart() { if (C.chapter && C.phase === "diagnostic" && !C.started.includes(C.chapter)) send("", "start"); }
+function maybeStart() { if (C.chapter && C.phase === "diagnostic" && !C.started.includes(C.chapter) && !C.probe_on) send("", "start"); }
 let poll = null;
 function render() {
   $("#crumb").textContent = "· " + C.title;
@@ -448,7 +451,7 @@ function render() {
 const PART = id => { const ch = C.chapters.find(x => x.id === id); return ch ? (ch.name || ch.title) : id; };
 async function openPart(id) {
   if (busy || id === C.chapter) return;
-  try { C = await post(`/api/courses/${C.id}/chapter`, {chapter: id}); showTab("chat"); render(); maybeStart(); }
+  try { C = await post(`/api/courses/${C.id}/chapter`, {chapter: id}); showTab("stage"); render(); maybeStart(); }
   catch (e) { $("#status").innerHTML = `<span class="err">${esc(e.message)}</span>`; }
 }
 
@@ -476,6 +479,13 @@ function renderDue() {
     <button class="primary" id="reviewBtn" ${can && !busy ? "" : "disabled"}>Review now</button>
     <div class="small muted" style="margin-top:6px">${can ? "Recall each topic from memory. One you get right comes back after a longer gap (1, 3, 7, 16, 35, 80 days); one you miss is asked again in the same session." : "Available after the diagnostic and outside the final assessment."}</div></div>`;
 }
+function renderPractice() {
+  if (C.practice_pool < 2 || !["teaching", "complete"].includes(C.phase)) return "";
+  const on = C.stage === "practice";
+  return `<div class="sec"><h3>Mixed practice</h3>
+    <button class="${on ? "" : "primary"}" id="practiceBtn" ${busy ? "disabled" : ""}>${on ? "End practice" : "Start mixed practice"}</button>
+    <div class="small muted" style="margin-top:6px">Problems that mix the ${C.practice_pool} topics you've reached your target on, in familiar and then new settings. It starts with one idea per problem and adds more as you solve them confidently.</div></div>`;
+}
 function renderSide() {
   const ss = C.map.subskills.filter(s => s.chapter === C.chapter); let groups = "", last = null;
   for (const s of ss) {
@@ -499,7 +509,9 @@ function renderSide() {
       <select id="target">${[3,4,5].map(t => `<option ${t === C.target ? "selected" : ""} value="${t}">${t} · ${esc(C.level_names[t])}</option>`).join("")}</select></div>
     <div class="sec"><h3>${C.chapters.length > 1 ? "This part: " + esc(PART(C.chapter)) : "Learning path"}</h3>${groups}
       <div class="small muted" style="margin-top:6px">Click a topic to work on it next. Levels are earned: two independent correct answers (one from your own recall) per step.</div></div>
-    ${renderDue()}
+    <div class="small muted" style="margin-top:8px"><label for="goalSel">Goal</label>
+      <select id="goalSel"><option value="">Not set</option>${Object.entries(GOAL_NAMES).map(([k, v]) => `<option value="${k}" ${C.goal === k ? "selected" : ""}>${v}</option>`).join("")}</select></div>
+    ${renderDue()}${renderPractice()}
     <div class="sec"><h3>Mastery over time</h3><div class="chart" id="chart"></div></div>
     <div class="sec"><h3>Answers</h3><div class="stats">
       <div class="stat"><b>${graded.length}</b><span class="small muted">graded</span></div>
@@ -509,6 +521,11 @@ function renderSide() {
     ${C.kind === "pdf" ? `<div class="sec small"><a href="/api/courses/${C.id}/pdf" target="_blank">Open the source PDF</a></div>` : ""}`;
   drawChart();
   $("#reviewBtn")?.addEventListener("click", () => send("", "review"));
+  $("#practiceBtn")?.addEventListener("click", async () => {
+    if (C.stage === "practice") { C = await post(`/api/courses/${C.id}/turn`, {command: "end practice"}); render(); }
+    else { showTab("stage"); send("", "practice"); }
+  });
+  $("#goalSel").onchange = async e => { C = await post(`/api/courses/${C.id}/goal`, {goal: e.target.value}); renderSide(); };
 }
 $("#side").onclick = e => {
   if (e.target.closest(".csum")) { e.target.closest(".csum").classList.toggle("open"); return; }
@@ -770,17 +787,21 @@ async function learnTopic(sid) {
 }
 function stepper() {
   const st = C.stage, order = STEPS.map(x => x[0]), cur = order.indexOf(st === "done" ? "final" : st);
-  const extra = st === "review" ? `<i></i><span class="on">Review</span>` : st === "done" ? `<i></i><span class="on">Passed</span>` : "";
+  const extra = st === "review" ? `<i></i><span class="on">Review</span>` : st === "practice" ? `<i></i><span class="on">Practice</span>` : st === "done" ? `<i></i><span class="on">Passed</span>` : "";
   return `<div class="steps">${STEPS.map(([k, n], j) => `${j ? "<i></i>" : ""}<span class="${k === st ? "on" : j < cur || st === "done" ? "done" : ""}" ${k === st ? 'aria-current="step"' : ""}>${n}</span>`).join("")}${extra}</div>`;
 }
 function lastTutor() { for (let i = C.chat.length - 1; i >= 0; i--) if (C.chat[i].role === "assistant") return {...C.chat[i], i}; return null; }
 async function renderStage() {
   const el = $("#stage"); if (!C) return;
-  $("#composer").hidden = $("#stage").hidden || (C.stage === "learn" && !busy);
+  const probing = (C.stage === "assess" && C.probe_on) || probe?.for === `${C.id}:${C.chapter}`;  // stays until "Start learning"
+  $("#composer").hidden = $("#stage").hidden || (C.stage === "learn" && !busy) || probing;
   $('[data-cmd="hint"]').hidden = !C.pending || ["assess", "final"].includes(C.stage);
   $("#conf").hidden = !C.pending;
   const f = C.focus && C.map.subskills.find(s => s.id === C.focus);
-  const topic = f && C.stage !== "assess" ? `<div class="topicline">${esc(PART(C.chapter))} · <b>${esc(f.name)}</b> · level ${C.levels[f.id]}/5 (target ${C.target})</div>` : "";
+  const [nIdeas, novel] = LADDER[C.practice?.level || 0];
+  const topic = C.stage === "practice" ? `<div class="topicline">Mixed practice · <b>${nIdeas} idea${nIdeas > 1 ? "s" : ""} per problem</b> · ${novel ? "new settings" : "familiar settings"} <button class="linkbtn" id="endP">End practice</button></div>`
+    : f && C.stage !== "assess" ? `<div class="topicline">${esc(PART(C.chapter))} · <b>${esc(f.name)}</b> · level ${C.levels[f.id]}/5 (target ${C.target})</div>` : "";
+  if (probing && !busy) return renderProbe(el);  // before the slides: the last answer's feedback and the summary come first
   if (C.stage === "learn" && !busy) return renderDeck(el, f, topic);
   const m = lastTutor();
   let inner;
@@ -799,6 +820,7 @@ async function renderStage() {
   if (tts.btn && !document.contains(tts.btn)) tts.stop();  // its screen was replaced
   if (m && !busy) tts.auto_(`${C.id}:msg:${m.i}`, el.querySelector(".screen .msg"), el.querySelector(".screen > .say"));
   $("#nextQ")?.addEventListener("click", () => send("", "next"));
+  $("#endP")?.addEventListener("click", async () => { C = await post(`/api/courses/${C.id}/turn`, {command: "end practice"}); render(); });
   $("#nextPart2")?.addEventListener("click", () => openPart(C.next_chapter));
 }
 async function renderDeck(el, f, topic) {
@@ -846,6 +868,66 @@ async function renderDeck(el, f, topic) {
   el.querySelectorAll(".dots button").forEach(d => d.onclick = () => { slideIdx = +d.dataset.k; renderStage(); });
 }
 function startTest() { send("", "check"); }
+
+// ---------- placement check: a goal, then quick multiple choice graded on the server, no model call per answer
+const LADDER = [[1, 0], [1, 1], [2, 0], [2, 1], [3, 0], [3, 1]];  // practice: (ideas combined, new setting?)
+const GOAL_NAMES = {exam: "Pass an exam", deep: "Understand it deeply", use: "Use it in practice"};
+let probe = null;  // {data, result, for}
+async function renderProbe(el) {
+  const head = stepper();
+  if (C.goal === undefined) {
+    el.innerHTML = head + `<div class="screen card"><div class="kicker">Before we start</div><h2 style="margin-top:4px">What's your goal with this document?</h2>
+      <div class="muted small">The questions and slides lean towards it. You can change it later in the sidebar.</div>
+      <div class="opts">${Object.entries(GOAL_NAMES).map(([k, v]) => `<button data-goal="${k}">${v}</button>`).join("")}</div>
+      <button class="linkbtn" data-goal="">Skip</button></div>`;
+    el.querySelectorAll("[data-goal]").forEach(b => b.onclick = async () => { C = await post(`/api/courses/${C.id}/goal`, {goal: b.dataset.goal}); renderStage(); });
+    return;
+  }
+  const want = `${C.id}:${C.chapter}`;
+  if (probe?.for !== want) {
+    el.innerHTML = head + `<div class="screen card center"><div class="typing"><span class="spinner"></span>Writing a few quick questions to see what you already know…</div></div>`;
+    try { probe = {for: want, data: await api(`/api/courses/${C.id}/probe`), result: null}; }
+    catch (e) { el.innerHTML = head + `<div class="screen card center"><span class="err">${esc(e.message)}</span> <button id="retryP">Try again</button></div>`; $("#retryP").onclick = () => renderProbe(el); return; }
+    C.cost = probe.data.cost; $("#cost").textContent = costLabel(C.cost);
+  }
+  const d = probe.data, r = probe.result;
+  if (d.waiting && !r) {  // the deeper questions are still being written
+    el.innerHTML = head + `<div class="screen card center"><div class="typing"><span class="spinner"></span>Writing a couple of deeper questions…</div></div>`;
+    try { const {course, ...data} = await api(`/api/courses/${C.id}/probe`); if (course) C = course; probe.data = data; }
+    catch (e) { probe = null; el.innerHTML = head + `<div class="screen card center"><span class="err">${esc(e.message)}</span></div>`; return; }
+    return renderStage();
+  }
+  if (d.done && !r) return probeSummary(el, head, d);
+  const q = r ? r.q0 : d.q;
+  el.innerHTML = head + `<div class="screen card"><div class="kicker">Check your level · question ${d.asked + (r ? 0 : 1)} (at most ${d.max})</div>
+    <div class="body" style="font-size:1.1em;margin:6px 0 4px">${md(q.question)}</div>
+    <div class="opts">${q.options.map((o, i) => `<button data-o="${i}" class="${r ? (i === r.correct ? "right" : i === r.choice ? "wrong" : "") : ""}" ${r ? "disabled" : ""}>${md(o)}</button>`).join("")}</div>
+    ${r ? `<div class="pnote ${r.right ? "ok" : ""}">${r.right ? "Right." : r.choice === -1 ? "No problem: that's what the slides are for." : r.choice === r.correct ? "Right, but marked as a guess, so it counts as not known yet." : "Not quite."} ${md(r.why)}</div>
+          <div style="margin-top:14px"><button class="primary" id="nextP">${r.done ? "See where you stand →" : "Next →"}</button></div>`
+      : `<div class="row small" style="margin-top:12px;gap:12px;flex-wrap:wrap"><span id="pconf" class="conf" style="margin-left:0" role="radiogroup" aria-label="How sure are you?"><span class="muted">How sure?</span>
+          <label><input type="radio" name="pconf" value="guess">Guessing</label><label><input type="radio" name="pconf" value="fairly">Fairly sure</label><label><input type="radio" name="pconf" value="sure">Sure</label></span>
+          <button class="linkbtn" data-o="-1">I don't know</button></div>`}</div>`;
+  hydrate(el);
+  if (r) { $("#nextP").onclick = () => { probe.result = null; renderStage(); }; return; }
+  el.querySelectorAll("[data-o]").forEach(b => b.onclick = async () => {
+    const choice = +b.dataset.o, confidence = document.querySelector("input[name=pconf]:checked")?.value || null;
+    el.querySelectorAll("[data-o]").forEach(x => x.disabled = true);
+    try {
+      const res = await post(`/api/courses/${C.id}/probe`, {key: q.key, choice, confidence});
+      const {course, ...data} = res; C = course;
+      probe.data = data; probe.result = {...res, choice, q0: q};
+      renderSide(); renderStage();
+    } catch (e) { probe = null; el.insertAdjacentHTML("beforeend", `<div class="err">${esc(e.message)}</div>`); }
+  });
+}
+function probeSummary(el, head, d) {
+  const ss = C.map.subskills.filter(s => s.chapter === C.chapter);
+  el.innerHTML = head + `<div class="screen card"><div class="kicker">Where you stand</div><h2 style="margin-top:4px">Here's your starting point</h2>
+    <ul class="mis">${ss.map(s => `<li><b>${esc(s.name)}</b>: ${esc(C.level_names[d.levels[s.id] ?? C.levels[s.id]])}</li>`).join("")}</ul>
+    <div class="muted small">Topics you already know go straight to a short test; the others start with slides.</div>
+    <div style="margin-top:14px"><button class="primary" id="goP">Start learning →</button></div></div>`;
+  $("#goP").onclick = () => { probe = null; C.probe_on = false; C.stage === "learn" ? renderStage() : send("", "next"); };  // test or final: ask the first question
+}
 function fitSlide() {  // one screen, no scrolling: shrink the type until the slide fits
   const sl = document.querySelector("#stage .slide"); if (!sl) return;
   const box = sl.querySelector(".txt") || sl; sl.scrollTop = 0;

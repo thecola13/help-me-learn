@@ -94,7 +94,15 @@ page would take about an hour for a 300-page book.
   - all parts with their progress.
   Click a topic to work on it, **Explain** for a written explanation, or a part to switch to it.
 - **Tutor tab, one screen at a time.** A row of steps at the top shows where you are:
-  1. **Check your level.** A few diagnostic questions, one per screen.
+  1. **Check your level.** First, once per course, your goal (pass an exam, understand it deeply, or
+     use it in practice), which steers questions and slides; change it in the sidebar. Then up to 10
+     quick multiple-choice questions, graded on the spot: a basic one per topic in learning-path
+     order, then deeper ones for the topics you got right. Missing a basic question places that
+     topic, and every topic that builds on it, at the start without asking. Placement: basic missed
+     0, deeper missed 1, deeper not reached 2, both right 3. *I don't know* and answers marked
+     *Guessing* count as not known. The basic questions are written in the background as soon as a
+     part is mapped (about 15 s on Haiku); the deeper ones while you answer. Parts whose old
+     chat-style check had already begun finish the old way.
   2. **Learn.** Each topic is taught as 3–6 slides. A slide holds one idea in at most 60 words,
      with an animated diagram (at most two per deck) or a figure from the PDF. Topics you
      already know (diagnostic level 3) skip straight to the test.
@@ -170,7 +178,15 @@ The model writes the questions and grades the answers, but the level rules live 
   - Topics of the part you're still learning are left to the teaching loop.
 - **Unannounced review.** Every 4th question checks an earlier topic, preferring due ones. Failing
   it lowers that topic.
-- **Diagnostic.** It places you at level 3 at most.
+- **Diagnostic.** It places you at level 3 at most; clicked answers never count as recall from memory.
+- **Mixed practice.** Once two topics have reached your target, **Start mixed practice** (sidebar)
+  gives problems that need several of them at once, without saying which: recognising the right
+  idea is part of the exercise. Difficulty climbs a ladder: one idea in a familiar setting, then a
+  new setting, then two ideas, up to three ideas in new settings. A clean answer marked *Sure*
+  climbs a rung; a miss drops one; hints, *Guessing* and *Fairly sure* hold. Harder/Easier jump two
+  rungs. Each idea in a problem is graded separately and feeds its level and its spaced review,
+  so a miss on a three-idea problem sends each idea you got wrong back to "relearn". Due topics
+  are mixed in first, then the least recently practised.
 - **Final assessment, per part.** Once every topic of a part reaches the target, you get one
   question per topic plus an integrative problem. A miss lowers that topic and sends you back
   to the loop.
@@ -197,6 +213,8 @@ without calling the API.
 | First turn in a part each hour | Sonnet | $0.055–0.13 (1-hour cache write of the part) |
 | Animated visual | Sonnet | ≈ $0.03 |
 | Slide deck | Haiku | < $0.001 |
+| Placement check (per part) | Haiku | ≈ $0.002 measured on a 4-topic test document; more for long parts (estimate: a few cents at most) |
+| Mixed practice problem | Sonnet | ≈ $0.02 (5 problems on a small test document, converted from plan token counts) |
 | One topic, end to end (slides, ~6 test turns, a re-explanation round, a diagram) | | ≈ $0.10–0.15 |
 | Explanation page | Haiku | < $0.01 |
 | Diagram repair | Haiku | < $0.01 |
