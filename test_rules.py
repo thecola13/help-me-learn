@@ -267,6 +267,48 @@ def closed(sc):
             assert sc["additionalProperties"] is False and set(sc["required"]) == set(sc["properties"])
         for v in sc.values(): closed(v)
     elif isinstance(sc, list): [closed(x) for x in sc]
-for M in (app.Deck, app.TutorTurn, app.PartMap, app.Lesson, app.Answer, app.Probe): closed(app.strict_schema(M.model_json_schema()))
+for M in (app.Deck, app.TutorTurn, app.PartMap, app.Lesson, app.Answer, app.Probe, app.Demo, app.Sheet): closed(app.strict_schema(M.model_json_schema()))
 assert "title" in app.strict_schema(app.Deck.model_json_schema())["$defs"]["Slide"]["properties"]
+
+# demos: the no-network policy comes before any script, whatever the model wrote
+for h in ("<!DOCTYPE html><html><head><script>1</script></head></html>", "<html><body><script>1</script>",
+          "<header><script>1</script></header>"):
+    out = app.demo_html(h); assert out.index("Content-Security-Policy") < out.lower().index("<script"), h
+    assert out.lower().count("<!doctype") == 1
+
+# problem sheets: a shown solution stays shown; grades only on linked, taught topics; solutions never sent
+c, _ = pcourse(2); c["phase"] = "teaching"; c["started"] = [c["chapter"]]
+c["levels"]["s1"] = 2; c["levels"]["s2"] = 0
+c["problems"] = [{"id": "p1", "sheet": "s.pdf", "title": "Ex 1", "statement": "Do it", "solution": "SECRET-ANSWER", "topics": ["s1", "s2"], "status": "new"}]
+app.start_problem(c, "p1"); assert c["sheet"]["pid"] == "p1" and "Do it" in c["chat"][-1]["content"]
+assert "SECRET-ANSWER" not in json.dumps(app.public(c)), "reference solution leaked"
+calls = []
+base_turn = dict(placements=[], misconception="", message="m", visual="", diagram_mermaid="", show_pages=[],
+                 focus_subskill_id="s1", question_subskill_id="s1", question_kind="application")
+def fake_turn(grades, asks=True):
+    def f(*a, **k):
+        calls.append(a)
+        return app.TutorTurn(**{**base_turn, "grades": grades, "asks_question": asks})
+    return f
+g = lambda sid, v: {"subskill_id": sid, "verdict": v, "unprompted": True, "kind": "application", "proposed_level": 3, "note": ""}
+real = app.call, app.load_doc, app.related
+app.load_doc = lambda cid: DOC; app.related = lambda *a, **k: ""
+app.call = fake_turn([g("s1", "partial"), g("s2", "partial")]); app.turn(c, "first try")
+assert c["problems"][0]["status"] == "attempted" and len(c["evidence"]["s2"]) == 0 and c["evidence"]["s1"][-1]["verdict"] == "partial"
+assert "<sheet_problem" in json.dumps(calls[-1][3]) and "SECRET-ANSWER" in json.dumps(calls[-1][3]), "tutor sees the problem and the reference"
+app.call = fake_turn([], asks=False); app.turn(c, "", command="just tell me")
+assert c["problems"][0]["status"] == "shown" and "sheet" not in c
+app.call = fake_turn([], asks=False); app.turn(c, "thanks")
+assert c["problems"][0]["status"] == "shown", "a later turn doesn't rewrite a shown problem"
+# sheet misses don't feed the test's two-misses rule; ending an untouched problem restores the question
+c2, _ = pcourse(2); c2["phase"] = "teaching"; c2["started"] = [c2["chapter"]]; c2["levels"]["s1"] = 2
+c2["problems"] = [{**c["problems"][0], "status": "new"}]; c2["pending"] = {"sid": "s2", "kind": "recall", "review": False}
+before = (c2["fail_streak"], dict(c2.get("todo", {})), c2.get("round"))
+app.start_problem(c2, "p1"); calls.clear()
+app.call = fake_turn([g("s1", "incorrect")]); app.turn(c2, "wrong"); app.turn(c2, "wrong again")
+assert (c2["fail_streak"], dict(c2.get("todo", {})), c2.get("round")) == before and "test round failed" not in json.dumps([a[3] for a in calls])
+q = {"sid": "s2", "kind": "recall", "review": False}; c2["pending"] = q
+app.start_problem(c2, "p1"); n = len(c2["chat"])
+assert c2["sheet"]["was_pending"] == q
+app.call, app.load_doc, app.related = real
 print("all rule checks passed")

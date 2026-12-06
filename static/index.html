@@ -77,6 +77,9 @@ main{display:flex;flex-direction:column;min-width:0;min-height:0;height:100%;ove
 .stat{background:var(--bg);border-radius:8px;padding:8px 10px}
 .stat b{display:block;font-size:20px}
 .mis li{font-size:13px;margin-bottom:4px}
+.plist{list-style:none;padding:0;margin:0 0 8px}.plist li{display:flex;justify-content:space-between;gap:8px;font-size:13px;margin-bottom:4px}
+.demo{margin:18px 0;border:1px solid var(--line);border-radius:12px;padding:14px}
+.demo iframe{width:100%;height:500px;border:0;display:block;color-scheme:normal}
 /* chart */
 .chart{position:relative}
 .chart svg{display:block;width:100%;height:120px}
@@ -486,6 +489,18 @@ function renderPractice() {
     <button class="${on ? "" : "primary"}" id="practiceBtn" ${busy ? "disabled" : ""}>${on ? "End practice" : "Start mixed practice"}</button>
     <div class="small muted" style="margin-top:6px">Problems that mix the ${C.practice_pool} topics you've reached your target on, in familiar and then new settings. It starts with one idea per problem and adds more as you solve them confidently.</div></div>`;
 }
+const PSTATUS = {new: "not tried", attempted: "in progress", solved: "solved", "solved with help": "solved with help", shown: "solution shown"};
+function renderProblems() {
+  const ps = C.problems || [], on = C.stage === "problem";
+  return `<div class="sec"><h3>Your problems</h3>
+    ${ps.length ? `<ul class="plist">${ps.map(p => `<li><button class="linkbtn" data-prob="${p.id}" ${busy || C.probe_on || C.phase === "final" ? "disabled" : ""}>${esc(p.title)}</button>
+      <span class="small muted">${PSTATUS[p.status]}${C.sheet?.pid === p.id ? " · open" : ""}</span></li>`).join("")}</ul>` : ""}
+    <button id="sheetBtn" ${busy || sheetBusy ? "disabled" : ""}>${sheetBusy ? `<span class="spinner"></span>Reading the sheet (up to a minute)…` : "Add a problem sheet"}</button>
+    ${on ? `<button id="endProb">End problem</button>` : ""}
+    <input id="sheetIn" type="file" accept=".pdf,.md,.markdown,.txt,.tex,.docx" hidden>
+    <div class="small muted" style="margin-top:6px">${sheetErr ? `<span class="err">${esc(sheetErr)}</span> ` : ""}Upload exercises from your course (PDF, Word, text). Work through them here with hints instead of answers.</div></div>`;
+}
+let sheetBusy = false, sheetErr = "";
 function renderSide() {
   const ss = C.map.subskills.filter(s => s.chapter === C.chapter); let groups = "", last = null;
   for (const s of ss) {
@@ -511,7 +526,7 @@ function renderSide() {
       <div class="small muted" style="margin-top:6px">Click a topic to work on it next. Levels are earned: two independent correct answers (one from your own recall) per step.</div></div>
     <div class="small muted" style="margin-top:8px"><label for="goalSel">Goal</label>
       <select id="goalSel"><option value="">Not set</option>${Object.entries(GOAL_NAMES).map(([k, v]) => `<option value="${k}" ${C.goal === k ? "selected" : ""}>${v}</option>`).join("")}</select></div>
-    ${renderDue()}${renderPractice()}
+    ${renderDue()}${renderPractice()}${renderProblems()}
     <div class="sec"><h3>Mastery over time</h3><div class="chart" id="chart"></div></div>
     <div class="sec"><h3>Answers</h3><div class="stats">
       <div class="stat"><b>${graded.length}</b><span class="small muted">graded</span></div>
@@ -524,6 +539,22 @@ function renderSide() {
   $("#practiceBtn")?.addEventListener("click", async () => {
     if (C.stage === "practice") { C = await post(`/api/courses/${C.id}/turn`, {command: "end practice"}); render(); }
     else { showTab("stage"); send("", "practice"); }
+  });
+  $("#sheetBtn")?.addEventListener("click", () => $("#sheetIn").click());
+  $("#sheetIn")?.addEventListener("change", async e => {
+    const f = e.target.files[0]; if (!f) return;
+    const fd = new FormData(); fd.append("files", f, f.name);
+    sheetBusy = true; sheetErr = ""; renderSide();
+    try {
+      const r = await fetch(`/api/courses/${C.id}/problems`, {method: "POST", body: fd});
+      const j = await r.json(); if (!r.ok) throw new Error(j.detail || r.statusText);
+      C = j; sheetErr = j.sheet_note || "";
+    } catch (err) { sheetErr = err.message; }
+    sheetBusy = false; render();
+  });
+  $("#endProb")?.addEventListener("click", async () => { C = await post(`/api/courses/${C.id}/turn`, {command: "end problem"}); render(); });
+  document.querySelectorAll("[data-prob]").forEach(b => b.onclick = async () => {
+    showTab("stage"); C = await post(`/api/courses/${C.id}/turn`, {command: "problem", focus: b.dataset.prob}); fresh = true; render();
   });
   $("#goalSel").onchange = async e => { C = await post(`/api/courses/${C.id}/goal`, {goal: e.target.value}); renderSide(); };
 }
@@ -694,7 +725,7 @@ async function openLesson(sid, refresh = false) {
   showTab("lesson");
   const s = C.map.subskills.find(x => x.id === sid), el = $("#lesson");
   const head = `<div class="lhead"><span class="badge">${C.levels[sid]}/5</span><h2 style="margin:0;flex:1">${esc(s.name)}</h2>
-    ${sayBtn(".lbody")}<button id="quiz" class="primary">Quiz me on this</button><button id="regen">Regenerate</button></div>
+    ${sayBtn(".lbody")}<button id="quiz" class="primary">Quiz me on this</button><button id="demoBtn" title="An interactive model of this topic to play with">Try it</button><button id="regen">Regenerate</button></div>
     <div class="muted small">${esc(s.description)}${s.pages.length ? ` · PDF pages ${s.pages[0]}–${s.pages.at(-1)}` : ""}</div>
     <div class="small muted" style="margin:6px 0 0">Other topics: <select id="lessonPick">${C.map.subskills.filter(x => x.chapter === s.chapter).map(x => `<option value="${x.id}" ${x.id === sid ? "selected" : ""}>${esc(x.name)}</option>`).join("")}</select></div>`;
   el.innerHTML = `<div class="lesson" data-sid="${sid}">${head}<p><span class="spinner"></span>Writing an explanation…</p></div>`;
@@ -707,9 +738,26 @@ async function openLesson(sid, refresh = false) {
     wireLesson(sid); hydrate(el);
   } catch (e) { el.querySelector("p").innerHTML = `<span class="err">${esc(e.message)}</span>`; }
 }
+async function openDemo(sid, refresh = false) {
+  const box = $("#demoBox") || Object.assign(document.createElement("section"), {id: "demoBox", className: "demo"});
+  $("#lesson .lhead").after(box); box.scrollIntoView({block: "nearest"});
+  box.innerHTML = `<span class="spinner"></span>Building an interactive demo (about a minute the first time)…`;
+  try {
+    const d = await api(`/api/courses/${C.id}/demo/${sid}${refresh ? "?refresh=1" : ""}`);
+    if ($("#lessonPick")?.value !== sid) return;
+    C.cost = d.cost; $("#cost").textContent = costLabel(C.cost);
+    box.innerHTML = `<div style="display:flex;gap:8px;align-items:center"><h3 style="margin:0;flex:1">${esc(d.title)}</h3><button id="demoRe">New demo</button><button id="demoX" aria-label="Close demo">Close</button></div>
+      <p class="small muted">${esc(d.instructions)}</p>`;
+    const fr = document.createElement("iframe");
+    fr.sandbox = "allow-scripts";  // its own opaque origin: no access to this page, cookies or the app's API
+    fr.title = d.title; fr.srcdoc = d.html; box.append(fr);
+    $("#demoRe").onclick = () => openDemo(sid, true); $("#demoX").onclick = () => box.remove();
+  } catch (e) { box.innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+}
 function wireLesson(sid) {
   $("#quiz").onclick = async () => { await learnTopic(sid); if (C.stage === "learn") send("", "check"); };
   $("#regen").onclick = () => openLesson(sid, true);
+  $("#demoBtn").onclick = () => openDemo(sid);
   $("#lessonPick").onchange = e => openLesson(e.target.value);
 }
 
@@ -787,7 +835,7 @@ async function learnTopic(sid) {
 }
 function stepper() {
   const st = C.stage, order = STEPS.map(x => x[0]), cur = order.indexOf(st === "done" ? "final" : st);
-  const extra = st === "review" ? `<i></i><span class="on">Review</span>` : st === "practice" ? `<i></i><span class="on">Practice</span>` : st === "done" ? `<i></i><span class="on">Passed</span>` : "";
+  const extra = st === "review" ? `<i></i><span class="on">Review</span>` : st === "practice" ? `<i></i><span class="on">Practice</span>` : st === "problem" ? `<i></i><span class="on">Your problem</span>` : st === "done" ? `<i></i><span class="on">Passed</span>` : "";
   return `<div class="steps">${STEPS.map(([k, n], j) => `${j ? "<i></i>" : ""}<span class="${k === st ? "on" : j < cur || st === "done" ? "done" : ""}" ${k === st ? 'aria-current="step"' : ""}>${n}</span>`).join("")}${extra}</div>`;
 }
 function lastTutor() { for (let i = C.chat.length - 1; i >= 0; i--) if (C.chat[i].role === "assistant") return {...C.chat[i], i}; return null; }
@@ -796,10 +844,13 @@ async function renderStage() {
   const probing = (C.stage === "assess" && C.probe_on) || probe?.for === `${C.id}:${C.chapter}`;  // stays until "Start learning"
   $("#composer").hidden = $("#stage").hidden || (C.stage === "learn" && !busy) || probing;
   $('[data-cmd="hint"]').hidden = !C.pending || ["assess", "final"].includes(C.stage);
+  document.querySelectorAll('[data-cmd="harder"],[data-cmd="easier"]').forEach(b => b.hidden = C.stage === "problem");
   $("#conf").hidden = !C.pending;
   const f = C.focus && C.map.subskills.find(s => s.id === C.focus);
   const [nIdeas, novel] = LADDER[C.practice?.level || 0];
-  const topic = C.stage === "practice" ? `<div class="topicline">Mixed practice · <b>${nIdeas} idea${nIdeas > 1 ? "s" : ""} per problem</b> · ${novel ? "new settings" : "familiar settings"} <button class="linkbtn" id="endP">End practice</button></div>`
+  const pb = C.stage === "problem" && (C.problems || []).find(p => p.id === C.sheet?.pid);
+  const topic = pb ? `<div class="topicline">Your problem · <b>${esc(pb.title)}</b> <span class="muted">(${esc(pb.sheet)})</span> <button class="linkbtn" id="endP2">End problem</button></div>`
+    : C.stage === "practice" ? `<div class="topicline">Mixed practice · <b>${nIdeas} idea${nIdeas > 1 ? "s" : ""} per problem</b> · ${novel ? "new settings" : "familiar settings"} <button class="linkbtn" id="endP">End practice</button></div>`
     : f && C.stage !== "assess" ? `<div class="topicline">${esc(PART(C.chapter))} · <b>${esc(f.name)}</b> · level ${C.levels[f.id]}/5 (target ${C.target})</div>` : "";
   if (probing && !busy) return renderProbe(el);  // before the slides: the last answer's feedback and the summary come first
   if (C.stage === "learn" && !busy) return renderDeck(el, f, topic);
@@ -821,6 +872,7 @@ async function renderStage() {
   if (m && !busy) tts.auto_(`${C.id}:msg:${m.i}`, el.querySelector(".screen .msg"), el.querySelector(".screen > .say"));
   $("#nextQ")?.addEventListener("click", () => send("", "next"));
   $("#endP")?.addEventListener("click", async () => { C = await post(`/api/courses/${C.id}/turn`, {command: "end practice"}); render(); });
+  $("#endP2")?.addEventListener("click", async () => { C = await post(`/api/courses/${C.id}/turn`, {command: "end problem"}); render(); });
   $("#nextPart2")?.addEventListener("click", () => openPart(C.next_chapter));
 }
 async function renderDeck(el, f, topic) {

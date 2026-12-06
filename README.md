@@ -93,6 +93,9 @@ page would take about an hour for a 300-page book.
   - the current part's subskills in prerequisite order, each with its 0–5 level;
   - all parts with their progress.
   Click a topic to work on it, **Explain** for a written explanation, or a part to switch to it.
+  In an explanation, **Try it** builds a small interactive demo of the topic (sliders and a live
+  picture, written by Sonnet in about 30 s and kept for next time). It runs in a sandboxed frame
+  that can't read the app, its cookies or your files, or make background requests.
 - **Tutor tab, one screen at a time.** A row of steps at the top shows where you are:
   1. **Check your level.** First, once per course, your goal (pass an exam, understand it deeply, or
      use it in practice), which steers questions and slides; change it in the sidebar. Then up to 10
@@ -187,6 +190,13 @@ The model writes the questions and grades the answers, but the level rules live 
   rungs. Each idea in a problem is graded separately and feeds its level and its spaced review,
   so a miss on a three-idea problem sends each idea you got wrong back to "relearn". Due topics
   are mixed in first, then the least recently practised.
+- **Your own problems.** **Add a problem sheet** (sidebar) reads exercises from a PDF, Word or text
+  file and lists them, copied verbatim. Pick one and work it out in the tutor: a wrong step gets
+  a nudge, never the solution; **Hint** gives a bigger push; **Just tell me** shows the full worked
+  solution. If the sheet has its own solutions, the tutor follows them but never shows them unasked
+  (they stay on the server). Each problem is linked to the course topics it exercises, and only
+  topics you've already been taught are graded. Scanned sheets aren't read; only the first ~30
+  pages of a sheet are.
 - **Final assessment, per part.** Once every topic of a part reaches the target, you get one
   question per topic plus an integrative problem. A miss lowers that topic and sends you back
   to the loop.
@@ -214,6 +224,9 @@ without calling the API.
 | Animated visual | Sonnet | ≈ $0.03 |
 | Slide deck | Haiku | < $0.001 |
 | Placement check (per part) | Haiku | ≈ $0.002 measured on a 4-topic test document; more for long parts (estimate: a few cents at most) |
+| Interactive demo (once per topic) | Sonnet | ≈ $0.04–0.05 (2 measured) |
+| Reading a problem sheet | Haiku | ≈ $0.001 for a 3-problem sheet |
+| Turn on one of your problems | Sonnet | ≈ $0.04 (4 measured before trimming the topic sources it carries; likely less now) |
 | Mixed practice problem | Sonnet | ≈ $0.02 (5 problems on a small test document, converted from plan token counts) |
 | One topic, end to end (slides, ~6 test turns, a re-explanation round, a diagram) | | ≈ $0.10–0.15 |
 | Explanation page | Haiku | < $0.01 |

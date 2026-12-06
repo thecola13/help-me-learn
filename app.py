@@ -149,6 +149,23 @@ class Probe(BaseModel):
     questions: list[ProbeQ]
 
 
+class Demo(BaseModel):
+    title: str
+    instructions: str
+    html: str
+
+
+class SheetProblem(BaseModel):
+    title: str
+    statement: str
+    solution: str
+    topics: list[str]
+
+
+class Sheet(BaseModel):
+    problems: list[SheetProblem]
+
+
 class Lesson(BaseModel):
     markdown: str
     visual: str
@@ -532,7 +549,7 @@ def apply_grade(c, g, events):
             if g["verdict"] != "correct": c.setdefault("integrative_misses", []).append(sid)
         elif sid in {s["id"] for s in active(c)}: c["final_results"][sid] = worst(c["final_results"].get(sid), g["verdict"])
         return
-    if p.get("sid") == sid and c["phase"] != "diagnostic":  # misses in a row on the question just asked
+    if p.get("sid") == sid and c["phase"] != "diagnostic" and not c.get("sheet"):  # misses in a row on the question just asked
         c["fail_streak"] = 0 if g["verdict"] == "correct" else c["fail_streak"] + 1
     if g["verdict"] == "incorrect" and review:
         set_level(c, sid, lvl - 1, "failed a spaced review", events); return
@@ -634,6 +651,7 @@ def stage(c):
     if ph == "diagnostic": return "assess"
     if ph == "final": return "final"
     if c.get("practice"): return "practice"
+    if c.get("sheet"): return "problem"
     if c.get("reviewing"): return "review"
     if c["focus"] and deck_todo(c, c["focus"]): return "learn"
     return "done" if ph == "complete" else "test"
@@ -657,7 +675,7 @@ def would_reach_target(c, sid):
 
 def after_test(c):
     """End of a graded test answer: move on when the topic is at target, re-explain when the round failed."""
-    if c["phase"] != "teaching" or c.get("reviewing") or c.get("practice") or not c["focus"]: return
+    if c["phase"] != "teaching" or c.get("reviewing") or c.get("practice") or c.get("sheet") or not c["focus"]: return
     f = c["focus"]
     if c["levels"][f] >= c["target"]:
         c["focus"] = next_focus(c) or f
@@ -883,6 +901,10 @@ def instruction(c, command):
         return ("The learner asked 'just tell me': override Socratic mode for the pending question only. Give the "
                 "answer clearly and concisely (fill `visual` if the answer involves parties, data flow or steps), then ask a NEW question that re-tests the "
                 "same idea from a different angle. Grade nothing.")
+    if c.get("sheet") and command == "just tell me":
+        return ("The learner asked to see the solution of the problem from their sheet. Give the complete worked "
+                "solution step by step (follow the reference solution if one is given, filling in its gaps), noting "
+                "where their attempt went off if they made one. Ask NO question (asks_question=false). Grade nothing.")
     if command == "hint":
         n = c.get("hints", 1)
         step = ("Point at what to look at, or ask one smaller guiding question" if n == 1 else
@@ -929,6 +951,15 @@ def instruction(c, command):
                 f"done: {bool(c['integrative'])}. Ask the integrative problem last. If the learner just answered the "
                 "integrative problem, say the assessment is complete without stating any levels or pass/fail (the "
                 "app computes and shows them) and ask nothing else.")
+    if c.get("sheet"):
+        pb = problem(c, c["sheet"]["pid"]); names = "; ".join(f"{i} '{sub(c, i)['name']}'" for i in pb["topics"]) or "none"
+        return ("PROBLEM FROM THE LEARNER'S OWN SHEET (in <sheet_problem>). Judge their latest message. If it fully "
+                "solves the problem (every part), confirm in 1-2 sentences, point out any gap in rigour or a neater "
+                "route, and ask NO question (asks_question=false). If not yet: do not reveal the solution; say what is "
+                "right so far, name the step that is off or missing, give the smallest nudge, and ask them to "
+                "continue (asks_question=true). Grade only the linked topics "
+                f"({names}), only on what this message showed, partial progress as 'partial'; no grades if it showed "
+                "nothing. No visual.")
     if c.get("practice"):
         pr = c["practice"]; prev = pr.get("targets") or []
         if command == "harder": pr["level"] = min(pr["level"] + 2, len(PRACTICE_LADDER) - 1)
@@ -1055,6 +1086,7 @@ def turn(c, text, command=None, confidence=None):
         c["practice"] = {"level": 0, "targets": [], "helped": False}; c["reviewing"] = False
         for x in practice_pool(c): c["told"].pop(x, None)  # help given on earlier questions doesn't carry over
     elif command and command not in ("hint", "just tell me", "harder", "easier"): c.pop("practice", None)
+    if command and command not in ("hint", "just tell me", "harder", "easier"): c.pop("sheet", None)
     if command == "check" and c["focus"]: start_round(c, c["focus"])
     learner = text.strip() or {"review": "(start a review of due topics)", "check": "(finished the slides: test me)",
                                "next": "(next question)","start": "(session start)", "harder": "harder", "easier": "easier",
@@ -1062,17 +1094,22 @@ def turn(c, text, command=None, confidence=None):
                                "after final": "(final assessment finished)", "hint": "(hint, please)"}.get(command, "")
     doc = load_doc(c["id"])
     f = sub(c, c["focus"])
-    practicing = bool(c.get("practice"))
-    reviewing = c.get("reviewing", False) or practicing  # both work from earlier topics, not the current part
+    practicing = bool(c.get("practice")); sheet = c.get("sheet")
+    reviewing = c.get("reviewing", False) or practicing or bool(sheet)  # both work from earlier topics, not the current part
     state = state_block(c, command)  # sets c["_review"] when the closing question is a review
     # ground the review: the source of the topic being asked and of the one just answered
     grounding = {x for x in (c.get("_review"), (c.get("pending") or {}).get("sid")) if x}
     if practicing: grounding = set(c["practice"].get("targets", [])) | set(c["practice"].get("next", []))
+    if sheet: grounding = set(problem(c, sheet["pid"])["topics"])
     grounding = {x for x in grounding if reviewing or sub(c, x)["chapter"] != c["chapter"]}
-    cap = 3000 if practicing else 6000  # ponytail: up to 6 sources in practice, so each is trimmed
+    cap = 3000 if practicing or sheet else 6000  # ponytail: up to 6 sources in practice, so each is trimmed
     extra = "".join(f"<review_topic_source topic=\"{sub(c, x)['name']}\">\n{subskill_text(doc, sub(c, x), cap)}\n"
                     "</review_topic_source>\n" for x in sorted(grounding))
     shown = [d for k, d in c.get("decks", {}).items() if k.split(":")[0] == c["focus"]][-2:]
+    if sheet:
+        pb = problem(c, sheet["pid"])
+        extra += (f"<sheet_problem title=\"{pb['title']}\">\n{pb['statement']}\n</sheet_problem>\n" +
+                  (f"<reference_solution>\n{pb['solution']}\n</reference_solution>\n" if pb["solution"] else ""))
     if shown and not reviewing:
         extra += "<slides_shown>\n" + "\n\n".join(slide_text(x) for d in shown for x in d["slides"]) + "\n</slides_shown>\n"
     if not reviewing: extra += related(c, doc, f"{learner} {f['name']} {' '.join(f['key_points'])}", f["sections"])
@@ -1083,15 +1120,21 @@ def turn(c, text, command=None, confidence=None):
     msgs = history + [{"role": "user", "content": extra + state + f"\n{tag}\n{learner}\n</learner>"}]
     system = system_blocks(c, doc)
     if reviewing: system = system[:1]  # review turns don't need (or pay to cache) the current part's text
-    t = call(SONNET, TutorTurn, system, msgs, "practice turn" if practicing else "review turn" if reviewing else "tutor turn", c["id"])
+    t = call(SONNET, TutorTurn, system, msgs, "problem turn" if sheet else "practice turn" if practicing else "review turn" if reviewing else "tutor turn", c["id"])
 
     old_pending = c.get("pending"); old_q = (old_pending or {}).get("sid")
     if command in ("just tell me", "hint"):
-        helped = {old_q} | (set(c["practice"].get("targets", [])) if practicing else set())
+        helped = {old_q} | (set(c["practice"].get("targets", [])) if practicing else set()) | \
+            (set(problem(c, sheet["pid"])["topics"]) if sheet else set())
+        if sheet: sheet["helped"] = True
         for x in helped - {None}: c["told"][x] = True  # the answer after help isn't unprompted
         if practicing: c["practice"]["helped"] = True
         if command == "just tell me": c["fail_streak"] = 0
     else:
+        if sheet:  # a sheet problem grades only its linked topics, and only ones already taught
+            ok = {x for x in problem(c, sheet["pid"])["topics"]
+                  if sub(c, x)["chapter"] in c["started"] + [c["chapter"]] and c["levels"][x] >= 1}
+            t.grades = [g for g in t.grades if g.subskill_id in ok]
         for g in t.grades: apply_grade(c, {**g.model_dump(), "confidence": confidence}, events)
         if practicing and command is None:
             pr = c["practice"]
@@ -1116,16 +1159,23 @@ def turn(c, text, command=None, confidence=None):
             place(c, {p.subskill_id: p.level for p in t.placements}, events)
         else:
             c["diag_count"] += 1
-    elif t.focus_subskill_id in mine and command not in ("focus", "check", "next") and stage(c) not in ("test", "practice"):
+    elif t.focus_subskill_id in mine and command not in ("focus", "check", "next") and stage(c) not in ("test", "practice", "problem"):
         c["focus"] = t.focus_subskill_id
     if t.grades and command != "just tell me": after_test(c)
-    advance_phase(c, events)
+    if not sheet: advance_phase(c, events)  # never switch to the final mid-problem; the next turn does it
     if c["phase"] == "final" and (nxt := next_chapter(c)) and chapter(c, nxt)["status"] == "new":
         start_expand(c, nxt)  # prefetch the next part while the learner takes the final
     if c["phase"] != "diagnostic" and command != "hint": c["q_count"] += 1
     qsid = t.question_subskill_id if t.question_subskill_id in c["levels"] else c["focus"]
     if qsid != old_q or command == "focus" or any("phase" in e for e in events): c["fail_streak"] = 0
     c["pending"] = {"sid": qsid, "kind": t.question_kind, "review": c.get("_review") == qsid}
+    if sheet and c.get("sheet"):  # how the learner's own problem went
+        pb = problem(c, sheet["pid"])
+        if command == "just tell me": pb["status"] = "shown"
+        elif command != "hint" and not t.asks_question:
+            pb["status"] = "solved with help" if sheet["helped"] else "solved"
+        elif pb["status"] == "new": pb["status"] = "attempted"
+        if pb["status"] in ("solved", "solved with help", "shown"): c["pending"] = None; c.pop("sheet", None)
     if c.get("practice"):
         pr = c["practice"]
         if command not in ("hint", "just tell me") and t.asks_question:
@@ -1276,7 +1326,9 @@ app = FastAPI()
 
 
 def public(c, costs=None):
-    out = {k: v for k, v in c.items() if k not in ("chat", "probe")}  # the probe holds the answer key
+    out = {k: v for k, v in c.items() if k not in ("chat", "probe", "demos", "problems")}  # answer keys, demo pages
+    out["demos"] = list(c.get("demos", {}))
+    out["problems"] = [{k: v for k, v in p.items() if k != "solution"} for p in c.get("problems", [])]
     out["chat"] = [{k: v for k, v in m.items() if k != "api"} for m in c["chat"]]
     out["overall"] = overall(c)
     out["cost"] = round((costs or course_costs())[c["id"]], 4)
@@ -1374,8 +1426,20 @@ class TurnReq(BaseModel):
 def post_turn(cid: str, req: TurnReq):
     with LOCK:
         c = load(cid)
-        if req.command not in (None, "start", "harder", "easier", "just tell me", "focus", "after final", "review", "check", "next", "hint", "practice", "end practice"):
+        if req.command not in (None, "start", "harder", "easier", "just tell me", "focus", "after final", "review", "check", "next", "hint", "practice", "end practice", "problem", "end problem"):
             raise HTTPException(400, "unknown command")
+        if c.get("sheet") and req.command in ("harder", "easier"):
+            raise HTTPException(409, "Harder/Easier don't apply to a problem from your sheet.")
+        if req.command == "problem":
+            if not any(p["id"] == req.focus for p in c.get("problems", [])): raise HTTPException(400, "unknown problem")
+            if c["phase"] in ("diagnostic", "final"): raise HTTPException(409, "Finish the placement check or the final test first.")
+            start_problem(c, req.focus); save(c); return public(c)
+        if req.command == "end problem":
+            if (sh := c.pop("sheet", None)):
+                c["pending"] = None
+                if c["chat"] and c["chat"][-1].get("problem") == sh["pid"]:  # untouched: back to the question it interrupted
+                    c["chat"].pop(); c["pending"] = sh.get("was_pending")
+            save(c); return public(c)
         if probe_on(c) and req.command != "focus":
             raise HTTPException(409, "Finish the quick placement check on the Tutor tab first.")
         if req.command == "end practice":  # no model call: back to where the learner was
@@ -1711,6 +1775,102 @@ def set_goal(cid: str, req: GoalReq):
         return public(c)
 
 
+# ---- interactive demos: one self-contained page per topic, shown in a sandboxed frame with no network
+DEMO_PROMPT = """Build ONE small interactive demo, as a single self-contained HTML document, that lets the learner explore
+one central idea of the topic below by changing something and watching the effect.
+- 1-3 controls (sliders, number inputs, buttons, toggles or draggable points), each with a visible <label> and its
+  current value, operable by keyboard. A live picture (inline SVG or canvas) that updates instantly as they change,
+  plus one readout line with the key quantity.
+- Be faithful to the document: its notation, definitions and realistic ranges. When there is a formula, compute
+  it exactly in JavaScript.
+- No external resources of any kind: no CDNs, libraries, web fonts, images by URL or network requests. Plain
+  HTML, CSS and JS in the one file. No KaTeX/MathJax: write math as plain text with Unicode (x², Σ, λ, θ).
+- Start with <meta name="color-scheme" content="light dark">, a transparent page background, and colours that work
+  in light and dark (prefers-color-scheme). Fill 100% width and fit in about 480px of height. System font, 15px.
+- title: at most 8 words. instructions: 1-2 sentences on what to try and what to notice (shown above the demo).
+- html: the complete document, starting with <!DOCTYPE html>."""
+
+DEMO_CSP = ("<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'unsafe-inline'; "
+            "style-src 'unsafe-inline'; img-src data: blob:; font-src data:; form-action 'none'\">")
+
+
+def demo_html(html):
+    """Lock the page down: no network at all, whatever the model wrote (the frame is also sandboxed)."""
+    return "<!DOCTYPE html>" + DEMO_CSP + re.sub(r"^\s*<!DOCTYPE[^>]*>", "", html, flags=re.I)  # first in the implicit head
+
+
+def make_demo(c, sid):
+    s = sub(c, sid)
+    goal = f"Learner's goal: {GOALS[c['goal']]}\n" if c.get("goal") in GOALS else ""
+    user = (f"Topic: {s['name']}\n{s['description']}\nKey points: {s['key_points']}\n{goal}\n"
+            f"<document_excerpt>\n{subskill_text(load_doc(c['id']), s, 12_000)}\n</document_excerpt>")
+    d = call(SONNET, Demo, DEMO_PROMPT, [{"role": "user", "content": user}], "demo", c["id"], max_tokens=12000).model_dump()
+    if "<script" not in d["html"].lower(): raise HTTPException(502, "The demo came out empty; try again.")
+    return d
+
+
+@app.get("/api/courses/{cid}/demo/{sid}")
+def demo(cid: str, sid: str, refresh: bool = False):
+    c = load(cid)
+    if sid not in c["levels"]: raise HTTPException(404, "unknown subskill")
+    new = make_demo(c, sid) if refresh or sid not in c.get("demos", {}) else None  # model call outside the lock
+    with LOCK:
+        c = load(cid)
+        if new: c.setdefault("demos", {})[sid] = new; save(c)
+        d = c["demos"][sid]
+        return {"title": d["title"], "instructions": d["instructions"], "html": demo_html(d["html"]),
+                "cost": round(course_costs()[cid], 4)}
+
+
+# ---- the learner's own problem sheets: problems copied verbatim, worked through with nudges and hints
+SHEET_PROMPT = """Extract the problems from this problem sheet, in the sheet's order.
+- title: short, e.g. "Exercise 3" or "Problem 2.1" (use the sheet's own numbering).
+- statement: the problem VERBATIM as markdown. Keep all math as LaTeX ($...$ inline, $$...$$ display), and keep
+  its parts (a), (b), ... inside the same problem. Include any data or definitions the problem needs.
+- solution: the sheet's own solution or final answer for it, verbatim, if the sheet contains one; else "".
+- topics: ids of the course topics listed below that the problem exercises; [] if none fit.
+Skip instructions, headers, marks, and anything that isn't a problem."""
+
+
+def problem(c, pid): return next(p for p in c.get("problems", []) if p["id"] == pid)
+
+
+@app.post("/api/courses/{cid}/problems")
+def add_sheet(cid: str, files: list[UploadFile] = File(...)):
+    raw = {(f.filename or "file").lstrip("/"): f.file.read() for f in files}
+    if sum(map(len, raw.values())) > 50_000_000: raise HTTPException(413, "That file is too large (50 MB max).")
+    try: doc = ingest.parse(raw)
+    except Exception as e: raise HTTPException(400, f"Couldn't read that file: {e}")
+    text = "\n\n".join(x["text"] for x in doc["sections"]).strip() or "\n\n".join(p.get("text", "") for p in doc.get("pages", [])).strip()
+    if len(text) < 20: raise HTTPException(400, "No text found in that file (scanned sheets aren't supported yet).")
+    c = load(cid)
+    topics = "\n".join(f"{s['id']}: {s['name']}" for s in c["map"]["subskills"])
+    t = call(HAIKU, Sheet, SHEET_PROMPT, [{"role": "user", "content": f"Course topics:\n{topics}\n\n<sheet>\n{text[:60_000]}\n</sheet>"}],
+             "problem sheet", cid, max_tokens=16000, effort="low")
+    if not t.problems: raise HTTPException(400, "No problems found in that file.")
+    name = files[0].filename or "sheet"
+    with LOCK:
+        c = load(cid); have = c.setdefault("problems", [])
+        for pb in t.problems:
+            have.append({"id": f"p{len(have) + 1}", "sheet": name, "title": pb.title.strip()[:80], "statement": pb.statement.strip(),
+                         "solution": pb.solution.strip(), "topics": [x for x in pb.topics if x in c["levels"]], "status": "new"})
+        save(c)
+        cut = f"Only the first ~{60_000 // 2000} pages were read; split the sheet to add the rest." if len(text) > 60_000 else ""
+        return {**public(c), "sheet_note": cut}
+
+
+def start_problem(c, pid):
+    """Show the problem as it is on the sheet (no model call); the tutor comes in on the first answer."""
+    pb = problem(c, pid)
+    c.pop("practice", None); c["reviewing"] = False; c["hints"] = 0
+    c["sheet"] = {"pid": pid, "helped": False, "was_pending": c.get("pending")}
+    for x in pb["topics"]: c["told"].pop(x, None)
+    msg = f"**{pb['title']}** (from your sheet)\n\n{pb['statement']}\n\nWork it out here and think out loud; ask for a hint whenever you're stuck."
+    c["chat"].append({"role": "assistant", "content": msg, "api": msg, "focus": c["focus"], "events": [], "grades": [],
+                      "diagram": "", "visual": "", "pages": [], "ts": time.time(), "problem": pid})
+    c["pending"] = {"sid": pb["topics"][0] if pb["topics"] else c["focus"], "kind": "application", "review": False}
+
+
 class PredictReq(BaseModel):
     deck: str
     slide: int
@@ -1746,7 +1906,7 @@ def set_focus(cid: str, req: FocusReq):
         if c["phase"] == "diagnostic": c["phase"] = "teaching"  # skipping the diagnostic: everything starts at 0
         if ch not in c["started"]: c["started"].append(ch)
         if c["phase"] in ("teaching", "complete"):
-            c["focus"] = req.sid; c["reviewing"] = False; c["pending"] = None; c.pop("practice", None)
+            c["focus"] = req.sid; c["reviewing"] = False; c["pending"] = None; c.pop("practice", None); c.pop("sheet", None)
             c.setdefault("todo", {})[req.sid] = deck_todo(c, req.sid) or "new"
         save(c)
         return public(c)
