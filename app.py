@@ -1,0 +1,1526 @@
+"""Help Me Learn, a Socratic tutor: upload a document, get a learning path one part at a time, get tutored.
+
+Methodology: Jane Street's socratic-tutor skill (diagnostic -> teaching loop with spaced review -> final
+assessment, levels 0-5). The model writes the questions and grades answers; the level rules below are
+enforced in code so they can't drift.
+
+Reading is localized: ingest.py builds the document's structure for free (outline, sections, \\ref links);
+each part ("chapter") is mapped into subskills only when the learner opens it, and the tutor sees the current
+part plus a few retrieved passages, never the whole file. Every API call goes through `call()`, which writes
+the ledger and enforces the monthly budget.
+"""
+import datetime, functools, json, os, re, shutil, subprocess, tempfile, threading, time, uuid
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Literal
+
+import anthropic
+import pymupdf
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.responses import FileResponse
+from pydantic import BaseModel
+
+import ingest, scene
+
+try:
+    import ocr
+except Exception:  # ponytail: OCR is optional; text layer is the fallback
+    ocr = None
+
+ROOT = Path(__file__).parent
+DATA = ROOT / "data"
+DATA.mkdir(exist_ok=True)
+LEDGER = DATA / "ledger.jsonl"
+SETTINGS = DATA / "settings.json"
+WHISPER_MODEL = ROOT / "models" / "ggml-small.bin"
+
+SONNET = "claude-sonnet-5-5"  # part mapping + tutoring (needs judgement)
+HAIKU = "claude-haiku-5-5"    # lessons, diagram repair (cheap)
+SCENE_MODEL = SONNET
+DECK_MODEL = HAIKU  # slides: ~$0.003 a deck; switch to SONNET if they read too generic  # compared on 3 technical briefs: Haiku was generic, Sonnet kept the protocol details (~$0.035 vs $0.002)
+# $/1M tokens: input, output, cache read, 1h cache write. platform.claude.com/docs/en/about-claude/pricing (Dec 2026)
+PRICES = {SONNET: (2.0, 10.0, 0.10, 4.0), HAIKU: (0.10, 0.50, 0.01, 0.20)}
+HAIKU_LONG = (0.50, 2.50, 0.05, 1.0)  # Haiku prompts over 100k tokens (cached tokens count)
+DEFAULT_BUDGET = 10.0                 # USD per calendar month
+
+# Who runs the model calls (picked on the Settings page, stored in data/settings.json):
+#   claude_api   - key.txt, billed per token, guarded by the monthly budget
+#   claude_plan  - the claude CLI logged in with a Claude Pro/Max plan
+#   chatgpt_plan - the codex CLI logged in with a ChatGPT plan; SONNET calls use the "strong" model, HAIKU the "fast" one
+KEY = ROOT / "key.txt"
+PROVIDERS = ("claude_api", "claude_plan", "chatgpt_plan")
+OPENAI_DEFAULT = {"strong": "gpt-6.2-sol", "fast": "gpt-6-luna"}
+
+
+def api_key(): return KEY.read_text().strip() if KEY.exists() else ""
+
+
+@functools.lru_cache(1)
+def _client(key): return anthropic.Anthropic(api_key=key)
+
+
+def settings(): return json.loads(SETTINGS.read_text()) if SETTINGS.exists() else {}
+
+
+def save_settings(**kw): SETTINGS.write_text(json.dumps(settings() | kw))
+
+
+def backend(): return settings().get("backend") or ("claude_api" if api_key() else "claude_plan")
+LOCK = threading.RLock()  # ponytail: one global lock, single local user; per-course locks if ever multi-user
+RUNNING = set()           # (cid, chapter) expansions in flight
+
+LEVEL_NAMES = ["unaware", "heard of it", "can follow along", "can do with help",
+               "can do independently", "can teach it / edge cases"]
+CHAPTER_CAP = 120_000     # chars of the current part kept in the (cached) tutor context
+
+# ---------------------------------------------------------------- schemas
+
+Kind = Literal["diagnostic", "recall", "explain", "application", "prediction",
+               "find_flaw", "connect", "edge_case", "teach_back", "integrative"]
+
+
+class Subskill(BaseModel):
+    id: str
+    name: str
+    group: str
+    description: str
+    key_points: list[str]
+    sections: list[str]
+    prerequisites: list[str]
+
+
+class PartMap(BaseModel):
+    title: str
+    summary: str
+    subskills: list[Subskill]
+
+
+class Grade(BaseModel):
+    subskill_id: str
+    verdict: Literal["correct", "partial", "incorrect"]
+    unprompted: bool
+    kind: Kind
+    proposed_level: int
+    note: str
+
+
+class Placement(BaseModel):
+    subskill_id: str
+    level: int
+    rationale: str
+
+
+class TutorTurn(BaseModel):
+    grades: list[Grade]
+    placements: list[Placement]
+    misconception: str
+    message: str
+    visual: str
+    diagram_mermaid: str
+    show_pages: list[int]
+    focus_subskill_id: str
+    question_subskill_id: str
+    question_kind: Kind
+    asks_question: bool
+
+
+class Slide(BaseModel):
+    title: str
+    body: str
+    visual: str
+    figure_page: int
+
+
+class Deck(BaseModel):
+    slides: list[Slide]
+
+
+class Lesson(BaseModel):
+    markdown: str
+    visual: str
+    diagram_mermaid: str
+    figure_pages: list[int]
+
+
+# ---------------------------------------------------------------- storage
+
+def cdir(cid):
+    if not re.fullmatch(r"[0-9a-f]{10}", cid): raise HTTPException(404, "course not found")
+    return DATA / cid
+
+
+def write_json(p, obj):
+    tmp = p.with_suffix(".tmp"); tmp.write_text(json.dumps(obj, ensure_ascii=False)); tmp.replace(p)  # atomic
+
+
+def load(cid):
+    p = cdir(cid) / "course.json"
+    if not p.exists(): raise HTTPException(404, "course not found")
+    c = json.loads(p.read_text())
+    for ch in c["chapters"]:  # server restarted mid-expansion
+        if ch["status"] == "expanding" and (cid, ch["id"]) not in RUNNING: ch["status"] = "new"
+    return c
+
+
+def save(c): write_json(cdir(c["id"]) / "course.json", c)
+def load_doc(cid): return json.loads((cdir(cid) / "doc.json").read_text())
+def save_doc(cid, doc): write_json(cdir(cid) / "doc.json", doc)
+
+
+_IDX = {}
+
+
+def search_index(cid):
+    key = (cdir(cid) / "doc.json").stat().st_mtime
+    if _IDX.get(cid, (None,))[0] != key: _IDX[cid] = (key, ingest.Index(load_doc(cid)))
+    return _IDX[cid][1]
+
+
+# ---------------------------------------------------------------- cost ledger + budget
+
+BUDGET_LOCK = threading.Lock()
+_spend = {"reserved": 0.0}  # worst-case cost of calls in flight
+
+
+def month(ts=None): return time.strftime("%Y-%m", time.localtime(ts))
+
+
+def ledger_rows():
+    if not LEDGER.exists(): return []
+    return [json.loads(ln) for ln in LEDGER.read_text().splitlines() if ln.strip()]
+
+
+def budget(): return settings().get("monthly_budget", DEFAULT_BUDGET)
+
+
+def spent_this_month():  # ponytail: re-reads the ledger each call (~1 KB per 5 calls); index it if it ever gets big
+    m = month()
+    return sum(r["usd"] for r in ledger_rows() if month(r["ts"]) == m)
+
+
+def usd(model, i, o, cr, cw):
+    p = HAIKU_LONG if model == HAIKU and i + cr + cw > 100_000 else PRICES[model]
+    return (i * p[0] + o * p[1] + cr * p[2] + cw * p[3]) / 1e6
+
+
+def reserve(model, system, messages, max_tokens):
+    """Worst case for this call (every input token a 1h cache write, max output) must fit under the cap."""
+    tokens = len(json.dumps(system, ensure_ascii=False) + json.dumps(messages, ensure_ascii=False)) / 2  # LaTeX: ~2 chars/token
+    p = HAIKU_LONG if model == HAIKU and tokens > 100_000 else PRICES[model]
+    est = (tokens * p[3] + max_tokens * p[1]) / 1e6
+    with BUDGET_LOCK:
+        spent, cap = spent_this_month(), budget()
+        if spent + _spend["reserved"] + est > cap:
+            raise HTTPException(402, f"Stopped to stay within your monthly budget: ${spent:.2f} of ${cap:.2f} spent "
+                                     f"this month, and this request could cost up to ${est:.2f}. Raise the budget under "
+                                     "Costs on the home page.")
+        _spend["reserved"] += est
+    return est
+
+
+def _text(content):
+    if isinstance(content, str): return content
+    return "\n\n".join(b.get("text", "") for b in content)
+
+
+def call_cli(model, schema, system, messages, op, cid, effort):
+    """Same contract as call(), through the unmodified claude or codex CLI on the user's own plan."""
+    sys_text = _text(system)
+    if len(messages) == 1: prompt = _text(messages[0]["content"])
+    else: prompt = "\n\n".join(f"<{m['role']}>\n{_text(m['content'])}\n</{m['role']}>" for m in messages) + \
+        "\n\nReply as the assistant to the last user message."
+    t0 = time.time()
+    if backend() == "chatgpt_plan": return _run_codex(model, schema, sys_text, prompt, op, cid, effort, t0)
+    with tempfile.NamedTemporaryFile("w", suffix=".txt") as sf:  # a whole part can exceed the argv limit
+        sf.write(sys_text); sf.flush()
+        return _run_cli(model, schema, sf.name, prompt, op, cid, effort, t0)
+
+
+def strict_schema(s):
+    """OpenAI structured outputs: every object closed, every property required, no defaults."""
+    if isinstance(s, list): return [strict_schema(x) for x in s]
+    if not isinstance(s, dict): return s
+    props = s.get("properties")  # field names (a field can be called "title") are kept; only annotations are dropped
+    s = {k: strict_schema(v) for k, v in s.items() if k not in ("default", "title", "properties")}
+    if props is not None: s["properties"] = {k: strict_schema(v) for k, v in props.items()}
+    if s.get("type") == "object" and "properties" in s:
+        s["additionalProperties"] = False; s["required"] = list(s["properties"])
+    return s
+
+
+def log_plan(model, op, cid, t0, i, o, cr, cw):
+    row = {"ts": time.time(), "model": model, "op": op, "course": cid, "in": i, "out": o, "cache_read": cr,
+           "cache_write": cw, "secs": round(time.time() - t0, 1), "usd": 0.0, "plan": True}  # covered by the plan
+    with BUDGET_LOCK, LEDGER.open("a") as f: f.write(json.dumps(row) + "\n")
+
+
+def _run_codex(model, schema, sys_text, prompt, op, cid, effort, t0):
+    m = (settings().get("openai_models") or OPENAI_DEFAULT)["strong" if model == SONNET else "fast"]
+    with tempfile.TemporaryDirectory() as d:  # empty dir: no AGENTS.md, nothing to read
+        d = Path(d)
+        (d / "sys.md").write_text(sys_text)
+        (d / "schema.json").write_text(json.dumps(strict_schema(schema.model_json_schema())))
+        try:
+            r = subprocess.run(["codex", "exec", "-m", m, "-c", f"model_instructions_file={d / 'sys.md'}",
+                                "-c", f"model_reasoning_effort={effort}", "--output-schema", str(d / "schema.json"),
+                                "-o", str(d / "out.json"), "--sandbox", "read-only", "--skip-git-repo-check",
+                                "--ephemeral", "--ignore-user-config", "--json", "-C", str(d), "-"],
+                               input=prompt, capture_output=True, text=True, timeout=600)
+            out = json.loads((d / "out.json").read_text())
+        except FileNotFoundError:
+            raise HTTPException(500, "ChatGPT mode needs the Codex CLI. Connect it in Settings.")
+        except (json.JSONDecodeError, subprocess.TimeoutExpired):
+            err = [l for l in r.stdout.splitlines() if '"error"' in l] if "r" in locals() else []
+            raise HTTPException(502, f"Codex gave no answer{': ' + err[-1][:300] if err else ''}. Check Settings, then retry.")
+    u = next((json.loads(l)["usage"] for l in r.stdout.splitlines()[::-1] if '"turn.completed"' in l), {})
+    log_plan(m, op, cid, t0, u.get("input_tokens", 0), u.get("output_tokens", 0), u.get("cached_input_tokens", 0), 0)
+    return schema.model_validate(out)
+
+
+def _run_cli(model, schema, sys_file, prompt, op, cid, effort, t0):
+    try:
+        r = subprocess.run(["claude", "-p", "--model", model, "--system-prompt-file", sys_file,
+                            "--json-schema", json.dumps(schema.model_json_schema()), "--effort", effort,
+                            "--output-format", "json", "--tools", "", "--no-session-persistence", "--setting-sources", ""],
+                           input=prompt, capture_output=True, text=True, timeout=600, cwd=tempfile.gettempdir())
+        d = json.loads(r.stdout)
+    except FileNotFoundError:
+        raise HTTPException(500, "Subscription mode needs Claude Code: install it and run `claude` once to log in.")
+    except (json.JSONDecodeError, subprocess.TimeoutExpired):
+        raise HTTPException(502, "Claude Code gave no answer. Check `claude auth status`, then retry.")
+    if d.get("is_error") or d.get("structured_output") is None:
+        raise HTTPException(502, f"Claude Code: {str(d.get('result') or d.get('subtype'))[:300]}")
+    u = d.get("usage", {})
+    log_plan(model, op, cid, t0, u.get("input_tokens", 0), u.get("output_tokens", 0),
+             u.get("cache_read_input_tokens", 0), u.get("cache_creation_input_tokens", 0))
+    return schema.model_validate(d["structured_output"])
+
+
+def call(model, schema, system, messages, op, cid=None, max_tokens=8000, effort="medium"):
+    if backend() != "claude_api": return call_cli(model, schema, system, messages, op, cid, effort)
+    if not api_key(): raise HTTPException(400, "No Anthropic API key. Add one in Settings, or pick a plan there.")
+    est = reserve(model, system, messages, max_tokens)
+    try:
+        t0 = time.time()
+        r = _client(api_key()).messages.parse(model=model, max_tokens=max_tokens, system=system, messages=messages,
+                                  output_format=schema, output_config={"effort": effort})
+        u = r.usage
+        row = {"ts": time.time(), "model": model, "op": op, "course": cid, "in": u.input_tokens,
+               "out": u.output_tokens, "cache_read": u.cache_read_input_tokens or 0,
+               "cache_write": u.cache_creation_input_tokens or 0, "secs": round(time.time() - t0, 1)}
+        row["usd"] = round(usd(model, row["in"], row["out"], row["cache_read"], row["cache_write"]), 6)
+        with BUDGET_LOCK, LEDGER.open("a") as f: f.write(json.dumps(row) + "\n")
+    finally:
+        with BUDGET_LOCK: _spend["reserved"] -= est
+    if r.stop_reason == "refusal":
+        raise HTTPException(502, "The model declined this request. Try rephrasing.")
+    if r.stop_reason == "max_tokens" or r.parsed_output is None:
+        raise HTTPException(502, "The model's answer was cut off. Please retry.")
+    return r.parsed_output
+
+
+def course_costs():
+    out = defaultdict(float)
+    for r in ledger_rows(): out[r["course"]] += r["usd"]
+    return out
+
+
+# ---------------------------------------------------------------- reading one part at a time
+
+EXPAND_PROMPT = """You are building one part of a learning path from a document. You see the outline of the whole
+document and the full text of ONE part of it (sections marked [x12] Title). Break that part into 3-8 concrete
+subskills a learner must master to genuinely understand it (fewer for short or narrow parts), grouped under 1-3
+groups.
+Rules:
+- Order subskills as a learning path: foundations first. ids are "s1", "s2", ... in path order; prerequisites
+  reference earlier ids of this part only.
+- Each subskill is something you can *test* (a concept, method, result, argument or protocol), not a section title.
+- key_points: 3-6 specific facts/ideas from the text that a master of the subskill knows.
+- sections: the section ids (e.g. "x12") whose text covers it.
+- Skip front matter, acknowledgements, reference lists and pure navigation text.
+- title: a short name for this part (<= 6 words). summary: 2-3 sentences on what it covers."""
+
+
+def outline(doc, chid=None):
+    return "\n".join(f"{'>> ' if ch['id'] == chid else ''}{ch['title']}" + (" (appendix)" if ch["appendix"] else "")
+                     for ch in doc["chapters"])
+
+
+def part_text(doc, chid, first=(), cap=CHAPTER_CAP):
+    secs = [s for s in doc["sections"] if s["chapter"] == chid]
+    if sum(len(s["text"]) for s in secs) > cap and first:  # too long: the sections being studied come first
+        secs.sort(key=lambda s: s["id"] not in first)
+    out, n = [], 0
+    for s in secs:
+        t = f"[{s['id']}] {s['title']}\n{s['text']}"
+        if n + len(t) > cap: t = t[:max(0, cap - n)] + "\n[... truncated]"
+        out.append(t); n += len(t)
+        if n >= cap: break
+    return "\n\n".join(out)
+
+
+def run_ocr(cid, doc, chid):
+    """Before mapping a part: pages with no text layer, broken glyphs ('di!erences') or mostly images get fast
+    OCR (macOS Vision, <1 s/page). Math/figure pages are upgraded later by `upgrade_ocr`."""
+    if doc["kind"] != "pdf" or ocr is None: return
+    pages = sorted({p for s in doc["sections"] if s["chapter"] == chid for p in s["pages"]})
+    todo = [p for p in pages if doc["pages"][p - 1]["needs_ocr"] and not doc["pages"][p - 1]["ocr"]]
+    for p in todo:
+        try: text = ocr.ocr_page(str(cdir(cid) / "source.pdf"), p - 1, "vision")
+        except Exception as e: print(f"OCR failed on page {p}: {e}"); continue
+        if text.strip(): doc["pages"][p - 1].update(text=text, ocr="vision")
+    if todo:
+        ingest.refresh_pdf_text(doc, chid)
+        with LOCK: save_doc(cid, doc)
+
+
+OCR_QUEUE = []
+OCR_LOCK = threading.Lock()
+
+
+def upgrade_ocr(cid, chid):
+    """Background: re-read the part's math-heavy / figure / broken pages with OvisOCR2 (LaTeX math, tables,
+    ~12 s/page, cached), so the tutor quotes formulas exactly. One worker; the part's text updates when done."""
+    if ocr is None: return
+    with OCR_LOCK:
+        if (cid, chid) in OCR_QUEUE: return
+        OCR_QUEUE.append((cid, chid))
+        if len(OCR_QUEUE) > 1: return  # the running worker will get to it
+
+    def work():
+        while True:
+            with OCR_LOCK:
+                if not OCR_QUEUE: return
+                cid_, chid_ = OCR_QUEUE[0]
+            try:
+                src = str(cdir(cid_) / "source.pdf")
+                doc = load_doc(cid_)
+                pages = sorted({p for s in doc["sections"] if s["chapter"] == chid_ for p in s["pages"]})
+                with pymupdf.open(src) as d:
+                    todo = [p for p in pages if doc["pages"][p - 1]["ocr"] != "ovis" and ocr.page_needs_ocr(d[p - 1])]
+                done = {p: ocr.ocr_page(src, p - 1, "ovis") for p in todo}
+                if done:
+                    with LOCK:
+                        doc = load_doc(cid_)
+                        for p, t in done.items():
+                            if t.strip(): doc["pages"][p - 1].update(text=t, ocr="ovis")
+                        ingest.refresh_pdf_text(doc, chid_); save_doc(cid_, doc)
+            except Exception as e:  # course deleted, model missing...: the text layer stays
+                print(f"OCR upgrade stopped for {cid_}/{chid_}: {e}")
+            with OCR_LOCK: OCR_QUEUE.pop(0)
+    threading.Thread(target=work, daemon=True).start()
+
+
+def expand_call(cid, chid):
+    doc = load_doc(cid)
+    run_ocr(cid, doc, chid)
+    ch = next(x for x in doc["chapters"] if x["id"] == chid)
+    user = (f"Document: {doc['title']}\nOutline (>> marks the part to map):\n{outline(doc, chid)}\n\n"
+            f"<part title=\"{ch['title']}\">\n{part_text(doc, chid, cap=150_000)}\n</part>\n\nMap this part.")
+    m = call(SONNET, PartMap, EXPAND_PROMPT, [{"role": "user", "content": user}], "map part", cid,
+             max_tokens=12000, effort="low")
+    return m.model_dump(), doc
+
+
+def merge(c, chid, m, doc):
+    """Add a mapped part's subskills to the course (ids are globalised as c3-s2)."""
+    ch = chapter(c, chid)
+    if ch["status"] == "ready": return
+    secs = {s["id"]: s for s in doc["sections"] if s["chapter"] == chid}
+    local = {s["id"] for s in m["subskills"]}
+    for s in m["subskills"]:
+        s["sections"] = [x for x in s["sections"] if x in secs] or list(secs)[:1]
+        pages = sorted({p for x in s["sections"] for p in secs[x]["pages"]})
+        figs = sorted({p for x in s["sections"] for p in secs[x]["figure_pages"]})
+        s.update(id=f"{chid}-{s['id']}", chapter=chid, pages=pages, figure_pages=figs[:8],
+                 prerequisites=[f"{chid}-{p}" for p in s["prerequisites"] if p in local])
+        c["map"]["subskills"].append(s)
+        c["levels"][s["id"]] = 0; c["evidence"][s["id"]] = []; c["mark"][s["id"]] = 0
+    ch.update(status="ready", name=m["title"], summary=m["summary"], error="")
+    if len(c["chapters"]) == 1: c["map"]["summary"] = m["summary"]
+    if re.match(r"Pages \d", c["title"]): c["title"] = c["map"]["title"] = m["title"]  # scans: no title until read
+
+
+def start_expand(c, chid):
+    """Map a part in the background; the model call runs outside LOCK, then lock -> reload -> merge -> save."""
+    ch = chapter(c, chid)
+    if ch["status"] in ("ready", "expanding"): return
+    ch["status"] = "expanding"; RUNNING.add((c["id"], chid))
+    cid = c["id"]
+
+    def work():
+        try:
+            m, doc = expand_call(cid, chid); err = ""
+        except Exception as e:
+            m, doc, err = None, None, str(getattr(e, "detail", "") or e)[:300]
+        finally:
+            RUNNING.discard((cid, chid))
+        with LOCK:
+            try: c2 = load(cid)
+            except HTTPException: return  # course deleted meanwhile
+            if m: merge(c2, chid, m, doc); upgrade_ocr(cid, chid)
+            else: chapter(c2, chid).update(status="error", error=err)
+            if m and c2.get("switch_to") == chid: activate(c2, chid)
+            if m: snapshot(c2)
+            save(c2)
+    threading.Thread(target=work, daemon=True).start()
+
+
+# ---------------------------------------------------------------- the methodology, in code
+
+def chapter(c, chid): return next(ch for ch in c["chapters"] if ch["id"] == chid)
+def active(c): return [s for s in c["map"]["subskills"] if s["chapter"] == c["chapter"]]
+def sub(c, sid): return next(s for s in c["map"]["subskills"] if s["id"] == sid)
+
+
+def overall(c):
+    """Mean progress over the main parts (unopened parts count as 0); appendices are optional."""
+    main = [ch for ch in c["chapters"] if not ch["appendix"]] or c["chapters"]
+    tot = 0
+    for ch in main:
+        ss = [s for s in c["map"]["subskills"] if s["chapter"] == ch["id"]]
+        if ss: tot += sum(c["levels"][s["id"]] for s in ss) / (5 * len(ss))
+    return round(100 * tot / len(main))
+
+
+def snapshot(c):
+    c["history"].append({"ts": time.time(), "overall": overall(c), "levels": dict(c["levels"])})
+
+
+def set_level(c, sid, new, why, events):
+    old = c["levels"][sid]
+    new = max(0, min(5, new))
+    if new == old: return
+    c["levels"][sid] = new
+    c["mark"][sid] = len(c["evidence"][sid])  # evidence for the next raise starts fresh
+    events.append({"sid": sid, "from": old, "to": new, "why": why})
+
+
+def apply_grade(c, g, events):
+    """Strict evaluation rules from the skill. Pure state update; testable without the API."""
+    sid = g["subskill_id"]
+    if sid not in c["levels"]: return
+    p = c.get("pending") or {}
+    review = p.get("review", False) and p.get("sid") == sid
+    if c.setdefault("told", {}).pop(sid, False):
+        g = {**g, "unprompted": False}  # first answer after an explanation / lesson / "just tell me" is never unprompted
+    c["evidence"][sid].append({**g, "review": review, "ts": time.time()})
+    lvl = c["levels"][sid]
+    if c["phase"] == "final":
+        if c.get("final_skip"): return  # this question was asked before the final began
+        rank = ["incorrect", "partial", "correct"]
+        worst = lambda a, b: b if a is None else min(a, b, key=rank.index)
+        if g["kind"] == "integrative":
+            c["integrative"] = worst(c["integrative"], g["verdict"])
+            if g["verdict"] != "correct": c.setdefault("integrative_misses", []).append(sid)
+        elif sid in {s["id"] for s in active(c)}: c["final_results"][sid] = worst(c["final_results"].get(sid), g["verdict"])
+        return
+    if p.get("sid") == sid and c["phase"] != "diagnostic":  # misses in a row on the question just asked
+        c["fail_streak"] = 0 if g["verdict"] == "correct" else c["fail_streak"] + 1
+    if g["verdict"] == "incorrect" and review:
+        set_level(c, sid, lvl - 1, "failed a spaced review", events); return
+    since = c["evidence"][sid][c["mark"][sid]:]
+    good = [e for e in since if e["verdict"] == "correct"]
+    # Levels are earned: 2+ independent correct checks since the last change, one of them unprompted recall.
+    if len(good) < 2 or not any(e["unprompted"] for e in good): return
+    if lvl >= 4:
+        kinds = {e["kind"] for e in good}
+        if {"edge_case", "teach_back"} <= kinds: set_level(c, sid, 5, "handled an edge case and taught it back", events)
+        return
+    new = min(max(lvl + 1, g["proposed_level"]), lvl + 2, 4)
+    set_level(c, sid, new, f"{len(good)} independent correct answers", events)
+
+
+def next_focus(c):
+    for s in active(c):
+        if c["levels"][s["id"]] < c["target"]: return s["id"]
+    return None
+
+
+def next_chapter(c):
+    """The next main part after the current one that isn't finished yet."""
+    ids = [ch["id"] for ch in c["chapters"] if not ch["appendix"]]
+    after = ids[ids.index(c["chapter"]) + 1:] if c["chapter"] in ids else ids
+    return next((i for i in after + ids if not chapter(c, i)["done"] and i != c["chapter"]), None)
+
+
+# Successive relearning (Rawson & Dunlosky): recall a topic correctly in one session, then again in later
+# sessions spaced further apart; a miss means relearn it now and restart the ladder.
+# ponytail: hand-set expanding ladder in days, not FSRS (its weights are fitted to flashcards, not to
+# open questions like these). Fit per-learner intervals once there are months of review data.
+INTERVALS = [1, 3, 7, 16, 35, 80]
+
+
+def day(ts): return datetime.date.fromtimestamp(ts).toordinal()
+
+
+def memory(ev):
+    """(stage, due_day) of one topic from its graded answers. due_day None = never recalled correctly.
+    Several correct answers on one day are one session; only an unprompted correct answer on or after the due
+    day climbs the ladder. Any miss after that sends it back to 'relearn today'."""
+    stage, due, relearn = 0, None, False
+    for e in ev:
+        d = day(e["ts"])
+        if e["verdict"] != "correct":
+            if due is not None: stage, due, relearn = 0, d, True
+        elif due is None or relearn:
+            stage, due, relearn = 0, d + INTERVALS[0], False
+        elif d >= due and e["unprompted"]:
+            stage = min(stage + 1, len(INTERVALS) - 1); due = d + INTERVALS[stage]
+    return stage, due
+
+
+def due_topics(c, now=None):
+    """Topics due for review, most overdue first. The current part's topics are left to the teaching loop
+    until the part is passed."""
+    today = day(now or time.time())
+    cur = c["chapter"] and not chapter(c, c["chapter"])["done"]
+    out = []
+    for s in c["map"]["subskills"]:
+        if cur and s["chapter"] == c["chapter"]: continue
+        _, due = memory(c["evidence"][s["id"]])
+        if due is not None and due <= today: out.append((due, s["id"]))
+    return [sid for _, sid in sorted(out)]
+
+
+def review_candidate(c):
+    """A due topic first; else the least-recently-tested practised one (any opened part, not the focus)."""
+    due = [d for d in due_topics(c) if d != c["focus"]]
+    if due: return due[0]
+    best = None
+    for s in c["map"]["subskills"]:
+        sid = s["id"]; ev = c["evidence"][sid]
+        if sid == c["focus"] or not ev or c["levels"][sid] < 2: continue
+        if best is None or ev[-1]["ts"] < c["evidence"][best][-1]["ts"]: best = sid
+    return best
+
+
+# ---- step-by-step flow: assess -> (slides -> test round)* per topic -> final test, all derived from state
+SKIP_SLIDES = 3   # a diagnostic placement at this level goes straight to the test (the diagnostic caps at 3)
+ROUND_MISSES = 2  # misses within one test round that send the learner to re-explanation slides
+
+
+def deck_todo(c, sid):
+    """'new' | 'remedial' | None: which slides the learner must see before being tested on sid.
+    Topics with answers but no entry (courses from before the slides) count as already taught."""
+    t = c.get("todo", {})
+    return t[sid] if sid in t else (None if c["evidence"].get(sid) else "new")
+
+
+def round_misses(c, sid):
+    ev = c["evidence"][sid]
+    return sum(e["verdict"] != "correct" for e in ev[c.get("round", {}).get(sid, c["mark"][sid]):])
+
+
+def stage(c):
+    ph = c["phase"]
+    if ph == "diagnostic": return "assess"
+    if ph == "final": return "final"
+    if c.get("reviewing"): return "review"
+    if c["focus"] and deck_todo(c, c["focus"]): return "learn"
+    return "done" if ph == "complete" else "test"
+
+
+def start_round(c, sid):
+    """The learner finished the slides: test them from here (the first answer isn't unprompted recall)."""
+    c.setdefault("todo", {})[sid] = None
+    c.setdefault("round", {})[sid] = len(c["evidence"][sid])
+    c["told"][sid] = True; c["fail_streak"] = 0
+
+
+def would_reach_target(c, sid):
+    """Would a fully correct answer now bring sid to the target? (Dry run of apply_grade on a copy.)"""
+    d = {"levels": dict(c["levels"]), "evidence": {sid: list(c["evidence"][sid])}, "mark": dict(c["mark"]),
+         "pending": c.get("pending"), "told": dict(c.get("told", {})), "phase": "teaching", "fail_streak": 0}
+    apply_grade(d, {"subskill_id": sid, "verdict": "correct", "unprompted": True, "kind": "application",
+                    "proposed_level": c["levels"][sid] + 1, "note": ""}, [])  # conservative: the smallest raise
+    return d["levels"][sid] >= c["target"]
+
+
+def after_test(c):
+    """End of a graded test answer: move on when the topic is at target, re-explain when the round failed."""
+    if c["phase"] != "teaching" or c.get("reviewing") or not c["focus"]: return
+    f = c["focus"]
+    if c["levels"][f] >= c["target"]:
+        c["focus"] = next_focus(c) or f
+    elif round_misses(c, f) >= ROUND_MISSES:
+        c.setdefault("todo", {})[f] = "remedial"
+
+
+def advance_phase(c, events):
+    if c["phase"] == "complete" and active(c) and next_focus(c):  # a review was failed: relearn the topic
+        c["phase"] = "teaching"; c["focus"] = next_focus(c); events.append({"phase": "teaching"})
+        c.setdefault("todo", {})[c["focus"]] = "remedial"
+    elif c["phase"] == "teaching" and active(c) and next_focus(c) is None:
+        c["phase"] = "final"; c["final_results"] = {}; c["integrative"] = None; c["final_skip"] = True
+        c["integrative_misses"] = []
+        events.append({"phase": "final"})
+    elif c["phase"] == "final":
+        ids = [s["id"] for s in active(c)]
+        if all(i in c["final_results"] for i in ids) and c["integrative"]:
+            failed = [i for i in ids if c["final_results"][i] != "correct"]
+            if c["integrative"] != "correct":  # the integrative miss lands on the topics it was weak on
+                weak = [i for i in ids if i in c.get("integrative_misses", [])] or [c["focus"] if c["focus"] in ids else ids[0]]
+                failed += [i for i in weak if i not in failed]
+            c["integrative_misses"] = []
+            if not failed:
+                c["phase"] = "complete"; chapter(c, c["chapter"])["done"] = True
+                events.append({"phase": "complete"})
+            else:
+                for i in failed:
+                    set_level(c, i, c["levels"][i] - 1, "missed in final assessment", events)
+                    c.setdefault("todo", {})[i] = "remedial"
+                c["phase"] = "teaching"; c["focus"] = next_focus(c) or c["focus"]
+                events.append({"phase": "teaching"})
+
+
+def activate(c, chid):
+    """Make a mapped part the current one: fresh parts start with a short diagnostic."""
+    c["chapter"] = chid; c.pop("switch_to", None)
+    ids = [s["id"] for s in active(c)]
+    fresh = not any(c["evidence"][i] for i in ids)
+    c.update(diag_count=0, fail_streak=0, pending=None, final_results={}, integrative=None)
+    c["focus"] = next_focus(c) or ids[0]
+    c["phase"] = ("complete" if chapter(c, chid)["done"] and next_focus(c) is None  # a forgotten topic reopens it
+                  else "diagnostic" if fresh else "teaching")
+    advance_phase(c, [])
+
+
+METHOD = """You are a personal tutor taking the learner from their current level to genuine mastery of a document,
+one part at a time, using the maieutic (Socratic) method: teach primarily by asking questions that force the
+learner to reason, predict and explain - not by lecturing.
+
+TEACHING LOOP
+- Ask exactly ONE question per message, and end the message with it. No hints, example answers or teaching
+  content after the question.
+- Prefer questions that make the learner: predict an outcome, explain why, find the flaw in a plausible-but-
+  wrong claim, apply an idea to a new case, or connect two ideas. Ground questions in the document's content.
+- The app teaches each topic with short explanation slides, then you TEST it. Your feedback is 1-3
+  sentences: what was right, what was missing or wrong. Do not lecture or re-teach at length: when a test
+  round fails, the app shows re-explanation slides built from the learner's errors.
+- Keep every message short enough to read on one screen (about 120 words plus the question).
+- When the learner is right, occasionally play devil's advocate ("are you sure? what about X?").
+- asks_question: true when the message ends with a question for the learner; false when the INSTRUCTION
+  says to ask none. Use LaTeX ($...$) for math; write currency as \\$ (e.g. \\$60k).
+
+VISUALS - REQUIRED whenever your message explains how something works (outside the diagnostic/final)
+- visual: a 1-3 sentence brief for an animated diagram the app draws from an icon library (parties, servers,
+  databases, keys, locks, shares, noise, data...). Use it for anything with parties exchanging messages, data
+  flowing through steps, who-learns-what, system structure or comparisons (e.g. "Three users each send
+  a request to a load balancer, which forwards each one to the least busy server; show what each server sees").
+  Be specific about parties, messages and order, faithful to the document. If your message walks through a
+  protocol, a pipeline, an algorithm's steps or who-knows-what, an empty visual is a mistake.
+- diagram_mermaid: only for flowcharts, decision trees, timelines or concept hierarchies (keep labels short,
+  quote labels with special characters). Never both visual and diagram_mermaid in one message.
+- NEVER draw what the closing question asks the learner to work out: no visual during the diagnostic or the
+  final assessment, and none that gives away the answer. Leave both "" otherwise.
+- show_pages: physical PDF pages whose figure/table helps (PDF documents only).
+
+EVALUATION - BE STRICT
+- grades: grade ONLY the learner's latest message, one entry per subskill it gave evidence on. Empty if it
+  contained no answer (greeting, command, question to you).
+- A vague or partially-correct answer is "partial", never "correct". Probe until you know whether they
+  understand. Do not attribute insight the learner did not actually express.
+- unprompted = true only if they produced it from their own recall/reasoning, NOT right after being told the
+  answer or given a strong hint.
+- kind = the type of question that was answered. proposed_level = the level (0-5) you believe their overall
+  performance on that subskill now shows. The app decides actual levels: raises need 2+ independent correct
+  checks incl. one unprompted; level 5 needs an edge_case AND a teach_back answered correctly.
+- Never flatter. "Not quite - why would X happen if Y were true?" beats "Great try!".
+- misconception: one short sentence if the answer revealed a specific misconception, else "".
+- note: one sentence on what the answer got right/missed (the learner sees it), in the learner's language.
+
+Levels: 0 unaware, 1 heard of it, 2 can follow along, 3 can do with help, 4 can do independently,
+5 can teach it / handle edge cases.
+
+FIELDS: message = what the learner sees (markdown). focus_subskill_id = subskill you are working on.
+question_subskill_id / question_kind = what your closing question tests. Never show subskill or section ids
+(c1-s2, x12...) to the learner: always use names. Use the learner's language (if they write in Italian, answer
+in Italian). Follow the INSTRUCTION in <tutor_state> each turn."""
+
+
+def system_blocks(c, doc):
+    lines = []
+    for ch in c["chapters"]:
+        mark = ">> " if ch["id"] == c["chapter"] else ""
+        lines.append(f"{mark}PART {ch.get('name') or ch['title']}" + (" (appendix)" if ch["appendix"] else "") +
+                     ("" if ch["status"] == "ready" else " [not opened yet]"))
+        for s in c["map"]["subskills"]:
+            if s["chapter"] == ch["id"]:
+                pg = f" (pages {s['pages'][0]}-{s['pages'][-1]}, figures {s['figure_pages']})" if s["pages"] else ""
+                lines.append(f"  {s['id']} [{s['group']}] {s['name']}: {s['description']} Key points: "
+                             f"{'; '.join(s['key_points'])}{pg} prereqs {s['prerequisites']}")
+    head = (f"{METHOD}\n\nDOCUMENT: {c['title']}\n\nLEARNING PATH (parts in order; >> marks the current part; "
+            "subskills only for opened parts):\n" + "\n".join(lines))
+    first = set(sub(c, c["focus"])["sections"]) if c["focus"] else ()
+    body = part_text(doc, c["chapter"], first)
+    return [{"type": "text", "text": head},
+            {"type": "text", "text": f"<current_part>\n{body}\n</current_part>",
+             "cache_control": {"type": "ephemeral", "ttl": "1h"}}]
+
+
+def instruction(c, command):
+    ph = c["phase"]
+    lv = ", ".join(f"{s['name']}: {c['levels'][s['id']]}/5" for s in active(c))
+    ch = chapter(c, c["chapter"]); name = ch.get("name") or ch["title"]
+    if command == "just tell me":
+        return ("The learner asked 'just tell me': override Socratic mode for the pending question only. Give the "
+                "answer clearly and concisely (fill `visual` if the answer involves parties, data flow or steps), then ask a NEW question that re-tests the "
+                "same idea from a different angle. Grade nothing.")
+    if command == "after final":
+        if ph == "complete":
+            nxt = next_chapter(c)
+            more = (f"Then tell them the next part is '{chapter(c, nxt)['title']}' (a button to continue is shown) "
+                    "and, meanwhile, offer one harder edge-case or teach-back question on this part."
+                    if nxt else "This was the last part: offer harder edge-case/teach-back questions for level 5 "
+                    "and end with one such question.")
+            return (f"The learner PASSED the final assessment of the part '{name}' (levels: {lv}). Congratulate "
+                    f"briefly (no flattery), summarise their weakest areas and the misconceptions they overcame. {more}")
+        return (f"The final assessment is over and the learner did NOT pass every part; missed subskills were lowered "
+                f"one level (now: {lv}). Summarise the gaps in 2-3 sentences and say re-explanation slides on them "
+                "come next. Ask NO question (asks_question=false).")
+    if command == "start" and ph == "diagnostic":
+        intro = ("Session start. Briefly greet, say the document has been mapped into a learning path (shown in "
+                 "the sidebar; longer documents are split into parts, opened one at a time)"
+                 if not c["started"] else f"We are starting a new part: '{name}'. Introduce it in one sentence")
+        return (f"{intro}, and say you'll start with a few questions, one at a time, to see what they already "
+                "know. Then ask the FIRST diagnostic question (easy) on this part. Do not teach.")
+    if ph == "diagnostic":
+        n = c["diag_count"]
+        if n >= 3:
+            more = "You may ask at most one more diagnostic question, " if n < 5 else "Do NOT ask more diagnostic questions; "
+            return (f"Diagnostic in progress ({n} questions asked). {more}or finish now: when finishing, fill "
+                    "placements for EVERY subskill of the current part (levels 0-3; untested subskills that depend "
+                    "on failed ones are 0-1), show the learner where they stand in 1-2 sentences, and say you'll "
+                    "start with the first weak topic in path order. Ask NO question (asks_question=false): the app "
+                    "shows explanation slides (or a test, for topics they already know) next.")
+        return (f"Diagnostic in progress ({n} of 3-5 questions asked). Grade the answer, give at most one neutral "
+                "sentence of acknowledgement (no teaching, no corrections yet), then ask the next diagnostic question, "
+                "spanning easy to hard and different subskills of the current part. placements must be empty.")
+    if ph == "final":
+        left = [s["id"] for s in active(c) if s["id"] not in c["final_results"]]
+        return (f"FINAL MIXED ASSESSMENT of the part '{name}'. No teaching, no hints, no visuals. Grade the answer, "
+                f"then ask the next assessment question. Subskills still to assess (one question each): "
+                f"{left or 'none'}. Integrative problem (question_kind='integrative', spanning several subskills) "
+                f"done: {bool(c['integrative'])}. Ask the integrative problem last. If the learner just answered the "
+                "integrative problem, say the assessment is complete without stating any levels or pass/fail (the "
+                "app computes and shows them) and ask nothing else.")
+    if c.get("reviewing"):
+        p = c.get("pending") or {}
+        due = due_topics(c); nxt = [d for d in due if d != p.get("sid")]
+        if due:
+            sid = (nxt or due)[0]; s = sub(c, sid); left = len(due)
+            last = ("If the answer is correct, the review session is over: say so in one sentence, then continue "
+                    "with one question on the current focus. Otherwise " if not nxt else "If the answer was not correct, ")
+            c["_review"] = sid
+            return (f"REVIEW SESSION (spaced retrieval of earlier topics, {left} due). Grade the answer. {last}give the "
+                    "right idea in 2-3 sentences, no visual. Then ask ONE recall question, answerable from memory, "
+                    f"on {sid} '{s['name']}' (part '{chapter(c, s['chapter'])['title']}'), from a different angle "
+                    f"than earlier questions on it. Set question_subskill_id={sid}. No hints.")
+        c["reviewing"] = False
+        return ("The review session is over. Grade the answer, say in one sentence how the review went, then continue "
+                f"with one question on the current focus.")
+    if ph == "complete":
+        weak = sorted((s["id"] for s in active(c)), key=lambda k: c["levels"][k])[:3]
+        return (f"The learner passed this part. Keep offering harder edge-case and teach-back questions for level 5 "
+                f"(weakest: {weak}), one question per message.")
+    f = c["focus"]; fs = sub(c, f) if f else None
+    if command == "check":
+        return (f"The learner just studied the explanation slides on {f} '{fs['name']}' (in <slides_shown>). Ask the "
+                "FIRST test question on it: recall or explain-why, answerable from what the slides taught, no hints. "
+                "Grade nothing.")
+    if command == "next":
+        return f"Ask the next test question on {f} '{fs['name']}'. Grade nothing."
+    parts = []
+    if command == "focus":
+        parts.append(f"The learner chose to work on {c['focus']} '{sub(c, c['focus'])['name']}' now. Briefly "
+                     "acknowledge, then start on it.")
+    if command in ("harder", "easier"):
+        parts.append(f"The learner asked for {command} questions. Adjust immediately and ask a new question.")
+    p = c.get("pending") or {}
+    if f and p.get("sid") == f and not p.get("review"):
+        parts.append(f"TEST of {f} '{fs['name']}'. Grade the answer and give 1-3 sentences of feedback, no visual.")
+        if round_misses(c, f) + 1 >= ROUND_MISSES:
+            parts.append("If this answer is NOT fully correct, this test round failed: say briefly what went wrong, "
+                         "that a short re-explanation follows, and ask NO question (asks_question=false).")
+        if would_reach_target(c, f):
+            parts.append("If this answer IS fully correct, the topic is done: confirm in one sentence, say the next "
+                         "topic follows, and ask NO question (asks_question=false).")
+        parts.append(f"Otherwise ask ONE new test question on {f}, of a different kind than the last ones "
+                     "(apply to a new case, explain why, spot the flaw in a claim, predict).")
+    rev = review_candidate(c)
+    if rev and c["q_count"] % 4 == 3 and command not in ("focus", "harder", "easier"):
+        parts.append(f"SPACED REVIEW: after grading, ask an unannounced review question on {rev} (do not say it is a "
+                     f"review). Set question_subskill_id={rev}.")
+        c["_review"] = rev
+    if not parts:
+        parts.append("Continue the teaching loop on the current focus.")
+    return " ".join(parts)
+
+
+def state_block(c, command):
+    rows = []
+    for s in active(c):
+        ev = c["evidence"][s["id"]][c["mark"][s["id"]]:]
+        cnt = {v: sum(e["verdict"] == v for e in ev) for v in ("correct", "partial", "incorrect")}
+        rows.append(f"  {s['id']} {s['name']}: {c['levels'][s['id']]}/5 (since last level change: {cnt})")
+    diff = {-2: "much easier", -1: "easier", 0: "normal", 1: "harder", 2: "much harder"}[c["difficulty"]]
+    p = c.get("pending") or {}
+    mis = "; ".join(m["text"] for m in c["misconceptions"][-5:]) or "none"
+    return (f"<tutor_state>\nphase: {c['phase']} | target level: {c['target']} | difficulty: {diff}\n"
+            f"current part skill map:\n" + "\n".join(rows) +
+            f"\ncurrent focus: {c['focus']}\nlast question tested: {p.get('sid')} ({p.get('kind')})\n"
+            f"consecutive failed attempts: {c['fail_streak']}\nrecent misconceptions: {mis}\n"
+            f"INSTRUCTION: {instruction(c, command)}\n</tutor_state>")
+
+
+def related(c, doc, query, focus_sections=()):
+    """Localized search over the document graph: first the definitions/results the focus sections \\ref in
+    OTHER parts (one hop on the ref edges, the passage around the \\label), then BM25 matches on what's being
+    discussed. Never the whole file."""
+    own = {s["id"] for s in doc["sections"] if s["chapter"] == c["chapter"]}
+    secs = {s["id"]: s for s in doc["sections"]}
+    owner = {lb: s["id"] for s in doc["sections"] for lb in s["labels"]}
+    out, seen = [], set()
+    for sid in focus_sections:
+        for lb in re.findall(r"\\(?:ref|cref|Cref|eqref|autoref)\{([^}]+)\}", secs[sid]["text"] if sid in secs else ""):
+            for one in lb.split(","):
+                tgt = owner.get(one.strip())
+                if not tgt or tgt in own or one in seen or len(out) >= 2: continue
+                if re.match(r"(ch|chap|sec|subsec|app|part):", one.strip()): continue  # want defs/theorems, not chapter intros
+                seen.add(one); t = secs[tgt]["text"]; i = t.find("\\label{" + one.strip())
+                out.append((secs[tgt]["title"], t[max(0, i - 400):i + 1100]))
+    for sid, t, score in search_index(c["id"]).search(query, k=2, exclude=own):
+        if score > 6 and len(out) < 3: out.append((secs[sid]["title"], t[:1500]))
+    return "".join(f"<related_passage section=\"{ti}\">\n{t}\n</related_passage>\n" for ti, t in out)
+
+
+def turn(c, text, command=None):
+    events = []
+    if command in ("harder", "easier"):
+        c["difficulty"] = max(-2, min(2, c["difficulty"] + (1 if command == "harder" else -1)))
+    c.pop("_review", None)
+    if command == "review" and c["phase"] in ("teaching", "complete"): c["reviewing"] = True
+    elif command: c["reviewing"] = False
+    if command == "check" and c["focus"]: start_round(c, c["focus"])
+    learner = text.strip() or {"review": "(start a review of due topics)", "check": "(finished the slides: test me)",
+                               "next": "(next question)","start": "(session start)", "harder": "harder", "easier": "easier",
+                               "just tell me": "just tell me", "focus": "(switched focus)",
+                               "after final": "(final assessment finished)"}.get(command, "")
+    doc = load_doc(c["id"])
+    f = sub(c, c["focus"])
+    reviewing = c.get("reviewing", False)
+    state = state_block(c, command)  # sets c["_review"] when the closing question is a review
+    # ground the review: the source of the topic being asked and of the one just answered
+    grounding = {x for x in (c.get("_review"), (c.get("pending") or {}).get("sid")) if x}
+    grounding = {x for x in grounding if reviewing or sub(c, x)["chapter"] != c["chapter"]}
+    extra = "".join(f"<review_topic_source topic=\"{sub(c, x)['name']}\">\n{subskill_text(doc, sub(c, x), 6000)}\n"
+                    "</review_topic_source>\n" for x in sorted(grounding))
+    shown = [d for k, d in c.get("decks", {}).items() if k.split(":")[0] == c["focus"]][-2:]
+    if shown and not reviewing:
+        extra += "<slides_shown>\n" + "\n\n".join(f"## {x['title']}\n{x['body']}" for d in shown for x in d["slides"]) + "\n</slides_shown>\n"
+    if not reviewing: extra += related(c, doc, f"{learner} {f['name']} {' '.join(f['key_points'])}", f["sections"])
+    history = [{"role": m["role"], "content": m["api"]} for m in c["chat"][-40:] if m.get("api")]
+    if history and history[0]["role"] == "assistant":
+        history = history[1:]
+    msgs = history + [{"role": "user", "content": extra + state + f"\n<learner>\n{learner}\n</learner>"}]
+    system = system_blocks(c, doc)
+    if reviewing: system = system[:1]  # review turns don't need (or pay to cache) the current part's text
+    t = call(SONNET, TutorTurn, system, msgs, "review turn" if reviewing else "tutor turn", c["id"])
+
+    old_q = (c.get("pending") or {}).get("sid")
+    if command == "just tell me":
+        if old_q: c["told"][old_q] = True
+        c["fail_streak"] = 0
+    else:
+        for g in t.grades: apply_grade(c, g.model_dump(), events)
+    if c["fail_streak"] >= 2 and old_q:  # second miss in a row: the tutor was told to explain directly this turn
+        c["told"][old_q] = True; c["fail_streak"] = 0
+    c.pop("final_skip", None)
+    if c.get("reviewing") and not due_topics(c): c["reviewing"] = False
+    if t.misconception.strip():
+        c["misconceptions"].append({"sid": c["focus"], "text": t.misconception.strip(), "ts": time.time()})
+    if command == "start" and c["chapter"] not in c["started"]: c["started"].append(c["chapter"])
+    mine = {s["id"] for s in active(c)}
+    if c["phase"] == "diagnostic":
+        if t.placements:
+            for p in t.placements:
+                if p.subskill_id in mine:
+                    set_level(c, p.subskill_id, min(p.level, 3), "diagnostic placement", events)  # 4+ must be earned
+            c["phase"] = "teaching"; events.append({"phase": "teaching"})
+            c["focus"] = next_focus(c) or c["focus"]  # path order: the slides teach the first weak topic
+            for sid in mine:
+                c.setdefault("todo", {})[sid] = None if c["levels"][sid] >= SKIP_SLIDES else "new"
+                c.setdefault("round", {})[sid] = len(c["evidence"][sid])
+        else:
+            c["diag_count"] += 1
+    elif t.focus_subskill_id in mine and command not in ("focus", "check", "next") and stage(c) != "test":
+        c["focus"] = t.focus_subskill_id
+    if t.grades and command != "just tell me": after_test(c)
+    advance_phase(c, events)
+    if c["phase"] == "final" and (nxt := next_chapter(c)) and chapter(c, nxt)["status"] == "new":
+        start_expand(c, nxt)  # prefetch the next part while the learner takes the final
+    if c["phase"] != "diagnostic": c["q_count"] += 1
+    qsid = t.question_subskill_id if t.question_subskill_id in c["levels"] else c["focus"]
+    if qsid != old_q or command == "focus" or any("phase" in e for e in events): c["fail_streak"] = 0
+    c["pending"] = {"sid": qsid, "kind": t.question_kind, "review": c.get("_review") == qsid}
+    if not t.asks_question or stage(c) == "learn": c["pending"] = None  # nothing open: slides or a button come next
+    c.pop("_review", None)
+    if events: snapshot(c)
+
+    now = time.time()
+    c["chat"].append({"role": "user", "content": text.strip(), "command": command, "ts": now,
+                      "api": f"<learner>\n{learner}\n</learner>"})
+    quiet = c["phase"] in ("diagnostic", "final") or reviewing or command in ("check", "next") or any(e.get("phase") == "final" for e in events)
+    explained(c, t.visual, quiet)
+    pages = [p for p in t.show_pages if 1 <= p <= c["pages"]][:3]
+    c["chat"].append({"role": "assistant", "content": t.message, "diagram": "" if quiet else t.diagram_mermaid.strip(),
+                      "visual": "" if quiet else t.visual.strip(), "focus": c["focus"], "pages": pages,
+                      "events": events, "grades": [g.model_dump() for g in t.grades], "ts": now, "api": t.message})
+    return c
+
+
+def explained(c, visual, quiet):
+    """A message that walks through the idea with a visual is an explanation: the next answer isn't unprompted."""
+    if visual.strip() and not quiet and c["focus"]: c["told"][c["focus"]] = True
+
+
+def new_course(cid, filename, doc):
+    return {"id": cid, "filename": filename, "kind": doc["kind"], "title": doc["title"],
+            "pages": len(doc.get("pages", [])), "macros": doc["macros"], "created": time.time(),
+            "chapters": [{"id": ch["id"], "title": ch["title"], "appendix": ch["appendix"], "chars": ch["chars"],
+                          "status": "new", "name": "", "summary": "", "done": False, "error": ""}
+                         for ch in doc["chapters"]],
+            "chapter": None, "started": [], "map": {"title": doc["title"], "summary": "", "subskills": []},
+            "levels": {}, "evidence": {}, "mark": {}, "phase": "diagnostic", "focus": None,
+            "target": 4, "difficulty": 0, "diag_count": 0, "q_count": 0, "fail_streak": 0,
+            "final_results": {}, "integrative": None, "misconceptions": [], "chat": [], "history": [],
+            "lessons": {}, "pending": None, "told": {}}
+
+
+# ---------------------------------------------------------------- lessons & scenes
+
+LESSON_PROMPT = """Write a clear, well-structured explanation of ONE subskill of the document below, for a learner.
+- Markdown with short sections (## headings), concrete examples from the document, and intuition before detail.
+- 300-600 words. LaTeX ($...$) for math; write currency as \\$ (e.g. \\$60k). End with a "Key takeaways" bullet list.
+- visual: a 1-3 sentence brief for an animated diagram drawn from an icon library (parties, servers, databases,
+  keys, shares, noise, data...) whenever the idea involves parties exchanging things, data flowing through
+  steps, who learns what, or a structure/comparison. Be specific and faithful to the text. "" if not useful.
+- diagram_mermaid: only for flowcharts/decision trees/timelines/hierarchies, and only if visual is "".
+  Keep labels short; wrap labels containing punctuation in double quotes. "" if not useful.
+- figure_pages: physical pages of the PDF whose figures/tables illustrate this (from the provided list only).
+- Do not quiz the learner here; questions happen in the tutoring chat."""
+
+
+def subskill_text(doc, s, cap):
+    secs = {x["id"]: x for x in doc["sections"]}
+    return "\n\n".join(f"[{x}] {secs[x]['title']}\n{secs[x]['text']}" for x in s["sections"] if x in secs)[:cap]
+
+
+def make_lesson(c, sid):
+    s = sub(c, sid)
+    user = (f"Subskill: {s['name']}\n{s['description']}\nKey points: {s['key_points']}\nFigure pages available: "
+            f"{s['figure_pages']}\n\n<document_excerpt>\n{subskill_text(load_doc(c['id']), s, 80_000)}\n</document_excerpt>")
+    out = call(HAIKU, Lesson, LESSON_PROMPT, [{"role": "user", "content": user}], "lesson", c["id"], effort="low").model_dump()
+    out["figure_pages"] = [p for p in out["figure_pages"] if p in s["figure_pages"] or p in s["pages"]][:4]
+    if out["visual"].strip(): out["diagram_mermaid"] = ""
+    return out
+
+
+def make_scene(cid, brief, sid, said=""):
+    c = load(cid)
+    src = subskill_text(load_doc(cid), sub(c, sid), 14_000) if sid in c["levels"] else ""
+    user = (f"<excerpt>\n{src}\n</excerpt>\n\n<explanation_it_illustrates>\n{said[:4000]}\n</explanation_it_illustrates>\n\n"
+            f"Visual brief: {brief}")
+    s = call(SCENE_MODEL, scene.Scene, scene.SCENE_PROMPT, [{"role": "user", "content": user}], "scene", cid,
+             max_tokens=6000, effort="low")
+    return scene.validate_scene(s.model_dump())
+
+
+DECK_PROMPT = """Teach ONE topic of a document as a short slide deck, one idea per slide, for a learner who will be
+tested on it right after.
+- 3-6 slides. Each slide: a title (max 8 words) and a body of AT MOST 60 words in markdown: one key idea,
+  intuition before formalism, at most one display formula ($$...$$, LaTeX; write currency as \\$). Short
+  bullets beat paragraphs. It must fit on one screen.
+- visual: a 1-2 sentence brief for an animated diagram (parties, servers, databases, keys, shares, noise, data
+  flows, who learns what, comparisons), drawn from an icon library. Use it on AT MOST 2 slides, where a picture
+  explains better than words. "" otherwise.
+- figure_page: a physical PDF page whose figure/table helps (from the list given only), else 0.
+- The last slide recaps the 2-3 things the learner must be able to explain.
+- Be faithful to the document; use its notation. Never quiz on the slides."""
+
+REMEDIAL = """This is a RE-EXPLANATION. The learner was tested and got things wrong (their errors are below).
+Build the deck around those errors: start from what they got wrong, explain the right idea from a different
+angle than before (new example or analogy, the document's own notation), and contrast it with the mistake."""
+
+
+def make_deck(c, sid, kind):
+    s = sub(c, sid)
+    user = (f"Topic: {s['name']}\n{s['description']}\nKey points: {s['key_points']}\nFigure pages available: "
+            f"{s['figure_pages']}\n\n<document_excerpt>\n{subskill_text(load_doc(c['id']), s, 40_000)}\n</document_excerpt>")
+    if kind == "remedial":
+        ev = c["evidence"][sid]
+        errs = [e["note"] for e in ev[-8:] if e["verdict"] != "correct" and e.get("note")]
+        mis = [m["text"] for m in c["misconceptions"] if m["sid"] == sid][-4:]
+        before = [x["title"] for k, d in c.get("decks", {}).items() if k.split(":")[0] == sid for x in d["slides"]]
+        user += (f"\n\n{REMEDIAL}\n<errors>\n" + "\n".join(f"- {x}" for x in errs + mis) +
+                 f"\n</errors>\nSlides they already saw (don't repeat them): {before}")
+    d = call(DECK_MODEL, Deck, DECK_PROMPT, [{"role": "user", "content": user}], "slides", c["id"],
+             max_tokens=4000, effort="low").model_dump()
+    d["slides"] = d["slides"][:6]
+    seen = 0
+    for x in d["slides"]:  # ponytail: hard cap of 2 drawn visuals per deck (~$0.03 each)
+        if x["visual"].strip(): seen += 1
+        if seen > 2: x["visual"] = ""
+        if x["figure_page"] not in s["figure_pages"] + s["pages"]: x["figure_page"] = 0
+    return d
+
+
+class FixReq(BaseModel):
+    code: str
+    error: str
+
+
+class Diagram(BaseModel):
+    mermaid: str
+
+
+# ---------------------------------------------------------------- HTTP
+
+app = FastAPI()
+
+
+def public(c, costs=None):
+    out = {k: v for k, v in c.items() if k not in ("chat",)}
+    out["chat"] = [{k: v for k, v in m.items() if k != "api"} for m in c["chat"]]
+    out["overall"] = overall(c)
+    out["cost"] = round((costs or course_costs())[c["id"]], 4)
+    out["level_names"] = LEVEL_NAMES
+    out["next_chapter"] = next_chapter(c) if c["phase"] == "complete" else None
+    out["due"] = due_topics(c)
+    out["stage"] = stage(c)
+    out["deck"] = deck_todo(c, c["focus"]) if c["focus"] else None
+    out["schedule"] = {sid: memory(ev)[1] and (memory(ev)[1] - day(time.time())) for sid, ev in c["evidence"].items()}
+    for ch in out["chapters"]:  # what opening a part costs: its text in, ~3k tokens out (Sonnet)
+        ch["estimate"] = round(usd(SONNET, min(ch["chars"], 150_000) / 2.2, 2000, 0, 0), 3)  # measured: ~2 chars/token
+    return out
+
+
+@app.get("/")
+def index(): return FileResponse(ROOT / "static" / "index.html", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/static/{name}")
+def static(name: str):
+    p = ROOT / "static" / name
+    if not re.fullmatch(r"[\w.-]+", name) or not p.is_file(): raise HTTPException(404)
+    return FileResponse(p, headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/api/courses")
+def list_courses():
+    out, costs = [], course_costs()
+    for p in sorted(DATA.glob("*/course.json"), key=lambda p: -p.stat().st_mtime):
+        c = json.loads(p.read_text())
+        if c["map"]["subskills"]:
+            out.append({"id": c["id"], "title": c["title"], "filename": c["filename"], "overall": overall(c),
+                        "phase": c["phase"], "parts": len(c["chapters"]), "due": len(due_topics(c)), "cost": round(costs[c["id"]], 4)})
+    return out
+
+
+@app.post("/api/courses")
+def create_course(files: list[UploadFile] = File(...)):
+    raw, total = {}, 0
+    for f in files:
+        data = f.file.read(); total += len(data)
+        if total > 150_000_000: raise HTTPException(413, "Upload is too large (150 MB max).")
+        raw[(f.filename or "file").lstrip("/")] = data
+    try:
+        doc = ingest.parse(raw)
+    except Exception as e:
+        raise HTTPException(400, f"Couldn't read that upload: {e}")
+    if doc["kind"] == "pdf" and ocr is None and sum(len(p["text"]) for p in doc["pages"]) < 200:
+        raise HTTPException(400, "This PDF has no text layer and local OCR isn't installed - run ./run.sh.")
+    cid = uuid.uuid4().hex[:10]
+    d = cdir(cid); d.mkdir()
+    try:
+        if doc["kind"] == "pdf": (d / "source.pdf").write_bytes(next(v for k, v in raw.items() if k.lower().endswith(".pdf")))
+        save_doc(cid, doc)
+        name = files[0].filename.split("/")[0] if len(files) > 1 else files[0].filename
+        c = new_course(cid, name or "document", doc)
+        first = next(ch["id"] for ch in doc["chapters"] if not ch["appendix"])
+        m, doc = expand_call(cid, first)  # only the first part is mapped now; the rest when opened
+        merge(c, first, m, doc); activate(c, first); snapshot(c)
+        save(c)
+        if doc["kind"] == "pdf": upgrade_ocr(cid, first)
+    except Exception:
+        shutil.rmtree(d, ignore_errors=True); raise
+    return public(c)
+
+
+@app.get("/api/courses/{cid}")
+def get_course(cid: str):
+    c = load(cid)
+    if c["kind"] == "pdf" and c["chapter"]: upgrade_ocr(cid, c["chapter"])  # resumes after a restart (pages are cached)
+    return public(c)
+
+
+@app.delete("/api/courses/{cid}")
+def delete_course(cid: str):
+    with LOCK: load(cid); shutil.rmtree(cdir(cid)); return {"ok": True}
+
+
+class TurnReq(BaseModel):
+    text: str = ""
+    command: str | None = None
+    focus: str | None = None
+    target: int | None = None
+    chapter: str | None = None
+
+
+@app.post("/api/courses/{cid}/turn")
+def post_turn(cid: str, req: TurnReq):
+    with LOCK:
+        c = load(cid)
+        if req.command not in (None, "start", "harder", "easier", "just tell me", "focus", "after final", "review", "check", "next"):
+            raise HTTPException(400, "unknown command")
+        if req.command == "focus":
+            if req.focus not in c["levels"]: raise HTTPException(400, "unknown subskill")
+            ch = sub(c, req.focus)["chapter"]
+            if ch != c["chapter"]: activate(c, ch)
+            c["focus"] = req.focus
+            if c["phase"] == "diagnostic": c["phase"] = "teaching"  # skipping the diagnostic: everything starts at 0
+            if ch not in c["started"]: c["started"].append(ch)
+        if not req.text.strip() and not req.command: raise HTTPException(400, "empty message")
+        turn(c, req.text[:8000], req.command)
+        save(c)
+        return public(c)
+
+
+@app.post("/api/courses/{cid}/chapter")
+def open_chapter(cid: str, req: TurnReq):
+    """Switch to a part; parts not mapped yet are mapped in the background (poll the course)."""
+    with LOCK:
+        c = load(cid)
+        if req.chapter not in {ch["id"] for ch in c["chapters"]}: raise HTTPException(400, "unknown part")
+        if chapter(c, req.chapter)["status"] == "ready": activate(c, req.chapter)
+        else:
+            c["switch_to"] = req.chapter
+            start_expand(c, req.chapter)
+        save(c)
+        return public(c)
+
+
+@app.post("/api/courses/{cid}/target")
+def set_target(cid: str, req: TurnReq):
+    with LOCK:
+        c = load(cid)
+        if req.target not in (3, 4, 5): raise HTTPException(400, "target must be 3, 4 or 5")
+        c["target"] = req.target
+        if c["phase"] == "complete" and next_focus(c): c["phase"] = "teaching"
+        advance_phase(c, [])
+        save(c); return public(c)
+
+
+@app.get("/api/courses/{cid}/lesson/{sid}")
+def lesson(cid: str, sid: str, refresh: bool = False):
+    c = load(cid)
+    if sid not in c["levels"]: raise HTTPException(404, "unknown subskill")
+    new = make_lesson(c, sid) if refresh or sid not in c["lessons"] else None  # model call outside the lock
+    with LOCK:
+        c = load(cid)
+        if new: c["lessons"][sid] = new
+        c["told"][sid] = True  # reading the explanation: the next answer on it isn't unprompted recall
+        save(c)
+        return {**c["lessons"][sid], "cost": round(course_costs()[cid], 4)}
+
+
+class SceneReq(BaseModel):
+    msg: int | None = None
+    lesson: str | None = None
+    deck: str | None = None
+    slide: int = 0
+
+
+@app.post("/api/courses/{cid}/scene")
+def get_scene(cid: str, req: SceneReq):
+    """Draw the visual a tutor message / lesson asked for (once; stored with the message)."""
+    c = load(cid)
+    if req.deck is not None:
+        if req.deck not in c.get("decks", {}) or not 0 <= req.slide < len(c["decks"][req.deck]["slides"]):
+            raise HTTPException(404, "no such slide")
+        holder = c["decks"][req.deck]["slides"][req.slide]; sid = req.deck.split(":")[0]; said = holder["body"]
+    elif req.msg is not None:
+        if not 0 <= req.msg < len(c["chat"]): raise HTTPException(404, "no such message")
+        holder = c["chat"][req.msg]; sid = holder.get("focus"); said = holder["content"]
+    else:
+        if req.lesson not in c["lessons"]: raise HTTPException(404, "no such lesson")
+        holder = c["lessons"][req.lesson]; sid = req.lesson; said = holder["markdown"]
+    if "scene" in holder: return {"scene": holder["scene"]}
+    if not holder.get("visual"): raise HTTPException(404, "no visual requested")
+    s = make_scene(cid, holder["visual"], sid, said)
+    with LOCK:
+        c = load(cid)
+        (c["decks"][req.deck]["slides"][req.slide] if req.deck is not None else c["chat"][req.msg]
+         if req.msg is not None else c["lessons"][req.lesson])["scene"] = s
+        save(c)
+    return {"scene": s}
+
+
+@app.get("/api/courses/{cid}/page/{n}.png")
+def page_png(cid: str, n: int):
+    out, src = cdir(cid) / f"page-{n}.png", cdir(cid) / "source.pdf"
+    if not out.exists():
+        if not src.exists(): raise HTTPException(404, "no PDF for this course")
+        with pymupdf.open(src) as d:
+            if not 1 <= n <= len(d): raise HTTPException(404, "no such page")
+            d[n - 1].get_pixmap(dpi=110).save(out)
+    return FileResponse(out, headers={"Cache-Control": "max-age=86400"})
+
+
+@app.get("/api/courses/{cid}/pdf")
+def pdf(cid: str):
+    p = cdir(cid) / "source.pdf"
+    if not p.exists(): raise HTTPException(404, "no PDF for this course")
+    return FileResponse(p, media_type="application/pdf")
+
+
+@app.get("/api/costs")
+def costs():
+    rows, m = ledger_rows(), month()
+    this = [r for r in rows if month(r["ts"]) == m]
+    by_op = defaultdict(lambda: {"calls": 0, "usd": 0.0})
+    for r in this:
+        o = by_op[f"{r['op']} ({ {SONNET: 'Sonnet', HAIKU: 'Haiku'}.get(r['model'], r['model'])})"]; o["calls"] += 1; o["usd"] += r["usd"]
+    for o in by_op.values(): o["avg"] = round(o["usd"] / o["calls"], 4); o["usd"] = round(o["usd"], 4)
+    days = defaultdict(float)
+    for r in this: days[time.strftime("%Y-%m-%d", time.localtime(r["ts"]))] += r["usd"]
+    spent, cap = round(sum(r["usd"] for r in this), 4), budget()
+    return {"month": m, "backend": backend(), "spent": spent, "budget": cap, "warn": spent >= 0.8 * cap, "blocked": spent >= cap,
+            "by_op": dict(sorted(by_op.items(), key=lambda kv: -kv[1]["usd"])),
+            "by_day": {k: round(v, 4) for k, v in sorted(days.items())}, "all_time": round(sum(r["usd"] for r in rows), 4),
+            "recent": this[-15:][::-1]}
+
+
+class BudgetReq(BaseModel):
+    monthly_budget: float
+
+
+@app.post("/api/costs")
+def set_budget(req: BudgetReq):
+    if not 0 <= req.monthly_budget <= 1000: raise HTTPException(400, "budget must be between 0 and 1000")
+    save_settings(monthly_budget=req.monthly_budget)
+    return costs()
+
+
+@app.post("/api/fix-diagram")
+def fix_diagram(req: FixReq):
+    d = call(HAIKU, Diagram, "You fix Mermaid diagram syntax. Return only valid Mermaid code with the same meaning. "
+             "Quote node labels containing punctuation or parentheses with double quotes; no markdown fences.",
+             [{"role": "user", "content": f"Code:\n{req.code[:6000]}\n\nParser error:\n{req.error[:1000]}"}],
+             "fix diagram", max_tokens=4000, effort="low")
+    return {"code": d.mermaid}
+
+
+@app.post("/api/transcribe")
+def transcribe(audio: UploadFile = File(...)):
+    if not shutil.which("whisper-cli") or not WHISPER_MODEL.exists():
+        raise HTTPException(503, "Local transcription not installed - run ./run.sh once.")
+    with tempfile.TemporaryDirectory() as tmp:
+        src = Path(tmp) / "in.audio"; wav = Path(tmp) / "in.wav"
+        src.write_bytes(audio.file.read())
+        r = subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", str(src), "-ar", "16000", "-ac", "1", str(wav)],
+                           capture_output=True, text=True)
+        if r.returncode: raise HTTPException(400, "Could not decode audio: " + r.stderr[-300:])
+        r = subprocess.run(["whisper-cli", "-m", str(WHISPER_MODEL), "-f", str(wav), "-nt", "-np", "-sns", "-l", "auto"],
+                           capture_output=True, text=True, timeout=300)
+        if r.returncode: raise HTTPException(500, "Transcription failed: " + r.stderr[-300:])
+    # drop whisper's non-speech tags: [BLANK_AUDIO], (BEEPING), *music*
+    text = " ".join(re.sub(r"\[[^\]]*\]|\([A-Z][A-Z _]*\)|\*[^*]*\*", " ", r.stdout).split())
+    return {"text": text}
+
+
+
+
+@app.get("/api/courses/{cid}/deck/{sid}")
+def deck(cid: str, sid: str):
+    """The slides the learner must see on sid now (cached; a re-explanation is rebuilt when there are new errors)."""
+    c = load(cid)
+    if sid not in c["levels"]: raise HTTPException(404, "unknown subskill")
+    kind = deck_todo(c, sid) or "new"
+    key = f"{sid}:new" if kind == "new" else f"{sid}:r{len(c['evidence'][sid])}"
+    if key not in c.get("decks", {}):
+        d = make_deck(c, sid, kind)  # model call outside the lock
+        with LOCK:
+            c = load(cid); c.setdefault("decks", {})[key] = d; save(c)
+    return {"key": key, "kind": kind, **c["decks"][key], "cost": round(course_costs()[cid], 4)}
+
+
+class FocusReq(BaseModel):
+    sid: str
+
+
+@app.post("/api/courses/{cid}/focus")
+def set_focus(cid: str, req: FocusReq):
+    """Pick a topic to learn: free (no model call); its slides come next."""
+    with LOCK:
+        c = load(cid)
+        if req.sid not in c["levels"]: raise HTTPException(400, "unknown subskill")
+        ch = sub(c, req.sid)["chapter"]
+        if ch != c["chapter"]:
+            if chapter(c, ch)["status"] != "ready": raise HTTPException(400, "that part isn't mapped yet")
+            activate(c, ch)
+        if c["phase"] == "diagnostic": c["phase"] = "teaching"  # skipping the diagnostic: everything starts at 0
+        if ch not in c["started"]: c["started"].append(ch)
+        if c["phase"] in ("teaching", "complete"):
+            c["focus"] = req.sid; c["reviewing"] = False; c["pending"] = None
+            c.setdefault("todo", {})[req.sid] = deck_todo(c, req.sid) or "new"
+        save(c)
+        return public(c)
+
+
+ASK_PROMPT = """The learner highlighted a passage of their study material and asked about it. Answer in at most
+120 words of markdown, grounded in the document excerpt; LaTeX ($...$) for math. If the question is outside
+the document, say so briefly and answer from general knowledge. Don't quiz them."""
+
+
+class AskReq(BaseModel):
+    sid: str
+    quote: str
+    context: str = ""
+    question: str
+
+
+class Answer(BaseModel):
+    answer: str
+
+
+@app.post("/api/courses/{cid}/ask")
+def ask(cid: str, req: AskReq):
+    c = load(cid)
+    if req.sid not in c["levels"]: raise HTTPException(400, "unknown subskill")
+    src = subskill_text(load_doc(cid), sub(c, req.sid), 12_000)
+    user = (f"<document_excerpt>\n{src}\n</document_excerpt>\n<material_shown>\n{req.context[:3000]}\n</material_shown>\n"
+            f"<highlighted>\n{req.quote[:1500]}\n</highlighted>\nQuestion: {req.question[:1000] or 'Explain this.'}")
+    a = call(HAIKU, Answer, ASK_PROMPT, [{"role": "user", "content": user}], "ask", cid, max_tokens=1000, effort="low")
+    return {"answer": a.answer, "cost": round(course_costs()[cid], 4)}
+
+
+# ---------------------------------------------------------------- settings: who runs the model
+
+def _sh(*cmd):
+    try: r = subprocess.run(cmd, capture_output=True, text=True, timeout=20); return r.stdout + r.stderr  # codex prints status on stderr
+    except (FileNotFoundError, subprocess.TimeoutExpired): return None
+
+
+def connections():
+    out = {"claude_api": {"ready": bool(api_key()), "detail": "Key saved" if api_key() else "No key yet"}}
+    with ThreadPoolExecutor(2) as ex:  # each CLI takes ~1-2 s to start
+        a, c = ex.map(lambda cmd: _sh(*cmd), [("claude", "auth", "status"), ("codex", "login", "status")])
+    if a is None: out["claude_plan"] = {"ready": False, "installed": False, "detail": "Claude Code is not installed"}
+    else:
+        try: a = json.loads(a)
+        except json.JSONDecodeError: a = {}
+        plan = a.get("loggedIn") and a.get("authMethod") == "claude.ai"
+        out["claude_plan"] = {"ready": bool(plan), "installed": True,
+                              "detail": f"Logged in · {a.get('subscriptionType', 'plan').title()} plan" if plan else "Not logged in with a Claude plan"}
+    if c is None: out["chatgpt_plan"] = {"ready": False, "installed": False, "detail": "Codex CLI is not installed"}
+    else:
+        ok = "ChatGPT" in c
+        out["chatgpt_plan"] = {"ready": ok, "installed": True, "detail": "Logged in with ChatGPT" if ok else "Not logged in with ChatGPT"}
+    return out
+
+
+def codex_models():
+    try: ms = json.loads((Path.home() / ".codex" / "models_cache.json").read_text())["models"]
+    except (OSError, KeyError, json.JSONDecodeError): return []
+    return [{"id": m["slug"], "about": m.get("description", "")} for m in ms if m.get("visibility") == "list"]
+
+
+@app.get("/api/settings")
+def get_settings():
+    return {"backend": backend(), "connections": connections(), "openai_models": settings().get("openai_models") or OPENAI_DEFAULT,
+            "codex_models": codex_models(), "claude_models": {"strong": SONNET, "fast": HAIKU}}
+
+
+class SettingsReq(BaseModel):
+    backend: str | None = None
+    api_key: str | None = None
+    openai_models: dict[str, str] | None = None
+
+
+@app.post("/api/settings")
+def put_settings(req: SettingsReq):
+    if req.api_key is not None:
+        k = req.api_key.strip()
+        if k and not k.startswith("sk-ant-"): raise HTTPException(400, "That doesn't look like an Anthropic API key (sk-ant-…).")
+        KEY.write_text(k); KEY.chmod(0o600)
+    if req.openai_models is not None:
+        if set(req.openai_models) != {"strong", "fast"} or not all(re.fullmatch(r"[\w.\-]{1,60}", v) for v in req.openai_models.values()):
+            raise HTTPException(400, "Pick a model for both roles.")
+        save_settings(openai_models=req.openai_models)
+    if req.backend is not None:
+        if req.backend not in PROVIDERS: raise HTTPException(400, "unknown provider")
+        save_settings(backend=req.backend)
+    return get_settings()
+
+
+LOGINS = {"claude_plan": ["claude", "auth", "login", "--claudeai"], "chatgpt_plan": ["codex", "login"]}
+
+
+@app.post("/api/settings/connect/{provider}")
+def connect(provider: str):
+    """Starts the CLI's own sign-in, which opens the browser on this machine."""
+    if provider not in LOGINS: raise HTTPException(404)
+    try: p = subprocess.Popen(LOGINS[provider], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except FileNotFoundError: raise HTTPException(400, "Install it first (see the command shown).")
+    threading.Timer(600, p.kill).start()  # never leave a stuck login behind
+    return {"started": True}
+
+
+TTS_REPO, TTS_CACHE, TTS_LOCK = "mlx-community/Kokoro-82M-bf16", DATA / "tts_cache", threading.Lock()
+
+
+@functools.cache
+def kokoro():
+    from mlx_audio.tts.utils import load_model
+    return load_model(TTS_REPO)
+
+
+class Speak(BaseModel):
+    text: str
+    voice: str = "af_heart"
+    speed: float = 1.0
+
+
+@app.post("/api/tts")
+def tts(s: Speak):
+    """Kokoro, local. One sentence-sized chunk per call; the page queues them. Cached on disk by content."""
+    import hashlib, wave
+    text, speed = s.text.strip()[:1500], min(max(s.speed, 0.5), 2.0)
+    if not text or not re.fullmatch(r"[abi][fm]_[a-z]+", s.voice): raise HTTPException(400)
+    f = TTS_CACHE / (hashlib.sha1(f"{s.voice}|{speed:.2f}|{text}".encode()).hexdigest() + ".wav")
+    if not f.exists():
+        import numpy as np
+        with TTS_LOCK:  # ponytail: one generation at a time; Kokoro is ~10x realtime so the queue never starves
+            m = kokoro()
+            audio = np.concatenate([np.asarray(r.audio, dtype=np.float32) for r in
+                                    m.generate(text=text, voice=s.voice, speed=speed, lang_code=s.voice[0])])
+        TTS_CACHE.mkdir(exist_ok=True)
+        tmp = f.with_suffix(".part")
+        with wave.open(str(tmp), "wb") as w:
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(m.sample_rate)
+            w.writeframes((np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes())
+        tmp.replace(f)
+    return FileResponse(f, media_type="audio/wav")
+
+
+if __name__ == "__main__":
+    def warm():  # first generation per language loads the phonemizer; pay it at startup, not on the first click
+        try:
+            with TTS_LOCK: [list(kokoro().generate(text="Hi.", voice=v, lang_code=v[0])) for v in ("af_heart", "bf_emma", "if_sara")]
+        except Exception as e: print("TTS unavailable:", e)
+    threading.Thread(target=warm, daemon=True).start()
+    import uvicorn
+    uvicorn.run(app, host="127.0.0.1", port=8765)

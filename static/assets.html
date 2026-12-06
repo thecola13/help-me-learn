@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Scenes: assets & demos</title>
+<style>
+  :root{--bg:#faf9f6;--fg:#191919;--mut:#666;--line:#e4e2dc;color-scheme:light}
+  :root[data-theme="dark"]{--bg:#121212;--fg:#efefef;--mut:#9c9c9c;--line:#2e2e2e;color-scheme:dark}
+  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#121212;--fg:#efefef;--mut:#9c9c9c;--line:#2e2e2e;color-scheme:dark}}
+  body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 ui-sans-serif,-apple-system,"Segoe UI",sans-serif}
+  main{max-width:1040px;margin:0 auto;padding:20px 16px 80px}
+  h1{font-size:22px;margin:0 0 4px}h2{font-size:17px;margin:34px 0 8px}
+  p.m{color:var(--mut);margin:0 0 12px}
+  header{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+  header .sp{flex:1}
+  button,select{font:inherit;font-size:13px;border:1px solid var(--line);background:transparent;color:inherit;border-radius:8px;padding:4px 10px;cursor:pointer}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(92px,1fr));gap:8px}
+  .cell{border:1px solid var(--line);border-radius:10px;padding:8px 4px 6px;text-align:center;font-size:11.5px;color:var(--mut)}
+  .cell svg{width:48px;height:48px;display:block;margin:0 auto 4px}
+  textarea{width:100%;box-sizing:border-box;min-height:220px;font:12px/1.4 ui-monospace,Menlo,monospace;background:transparent;color:inherit;border:1px solid var(--line);border-radius:8px;padding:8px}
+  .err{color:#ec4647;font-size:13px;min-height:1.4em}
+  .demo{margin-bottom:8px}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Scenes</h1><span class="sp"></span>
+    <label>Color <select id="col"></select></label>
+    <button id="theme">Toggle dark</button>
+  </header>
+  <p class="m">Asset library and animated diagram templates used by the tutor. Click a scene and use ← → to step.</p>
+
+  <h2>Assets</h2>
+  <div class="grid" id="assets"></div>
+
+  <h2>(a) Splitting a shared bill — circle</h2><div class="demo" id="d-a"></div>
+  <h2>(b) Weather stations report to a forecast centre — hub</h2><div class="demo" id="d-b"></div>
+  <h2>(c) Without vs with a cache — two_worlds</h2><div class="demo" id="d-c"></div>
+  <h2>(d) Two classes vote on a field trip — grid</h2><div class="demo" id="d-d"></div>
+  <h2>(e) Pipeline — static</h2><div class="demo" id="d-f"></div>
+
+  <h2>Learning-path map (topicMap)</h2><div class="demo" id="d-map"></div><p class="m" id="map-out"></p>
+
+  <h2>Playground</h2>
+  <p class="m">Paste scene JSON (schema in scene.py) and press Render.</p>
+  <textarea id="pg"></textarea><button id="pg-go">Render</button><div class="err" id="pg-err"></div>
+  <div class="demo" id="d-pg"></div>
+</main>
+<script src="scenes.js"></script>
+<script>
+const A = (type, source, target, extra = {}) => ({type, source, target, token_asset: "note", token_label: "", text: "", color: "gray", ...extra});
+const S = (source, target, token_asset, token_label, color) => A("send", source, target, {token_asset, token_label, color});
+const K = (target, text) => A("know", target, target, {text});
+
+const DEMOS = {
+  a: {title: "Three friends settle a shared bill", template: "circle", hub: "",
+    nodes: [
+      {id: "A", asset: "person", label: "Alice", sublabel: "paid €60", color: "blue", group: ""},
+      {id: "B", asset: "person", label: "Bob", sublabel: "paid €0", color: "orange", group: ""},
+      {id: "C", asset: "person", label: "Carol", sublabel: "paid €30", color: "aqua", group: ""}],
+    edges: [
+      {id: "ba", source: "B", target: "A", label: "", style: "solid", directed: true},
+      {id: "ca", source: "C", target: "A", label: "", style: "solid", directed: true},
+      {id: "bc", source: "B", target: "C", label: "", style: "solid", directed: true}],
+    groups: [], initially_hidden: [],
+    steps: [
+      {caption: "Dinner cost €90, so each person's fair share is €30.",
+        actions: [A("pulse", "A", "A"), A("pulse", "B", "B"), A("pulse", "C", "C"), K("A", "owed €30"), K("B", "owes €30"), K("C", "even")]},
+      {caption: "Bob owes €30 and Alice is owed €30, so Bob pays Alice directly.",
+        actions: [S("B", "A", "coin", "€30", "orange"), K("A", "settled")]},
+      {caption: "Everyone has now paid exactly €30, with a single transfer.",
+        actions: [A("label", "A", "A", {text: "€30"}), A("label", "B", "B", {text: "€30"}), A("label", "C", "C", {text: "€30"})]}]},
+  b: {title: "Weather stations feed a forecast", template: "hub", hub: "S",
+    nodes: [
+      {id: "c1", asset: "antenna", label: "Station 1", sublabel: "coast", color: "blue", group: ""},
+      {id: "c2", asset: "antenna", label: "Station 2", sublabel: "valley", color: "orange", group: ""},
+      {id: "c3", asset: "antenna", label: "Station 3", sublabel: "hills", color: "aqua", group: ""},
+      {id: "c4", asset: "antenna", label: "Station 4", sublabel: "city", color: "magenta", group: ""},
+      {id: "S", asset: "server", label: "Forecast centre", sublabel: "", color: "gray", group: ""},
+      {id: "M", asset: "chart", label: "Forecast", sublabel: "", color: "green", group: ""}],
+    edges: [
+      ...["c1", "c2", "c3", "c4"].map((c, i) => ({id: "e" + (i + 1), source: c, target: "S", label: "readings", style: "solid", directed: true})),
+      {id: "e5", source: "S", target: "M", label: "model", style: "dashed", directed: true}],
+    groups: [], initially_hidden: ["M", "e5"],
+    steps: [
+      {caption: "Each station measures temperature, pressure and wind every hour.",
+        actions: ["c1", "c2", "c3", "c4"].map(c => A("pulse", c, c))},
+      {caption: "All stations send their readings to the forecast centre.",
+        actions: [S("c1", "S", "table", "T, p, wind", "blue"), S("c2", "S", "table", "T, p, wind", "orange"), S("c3", "S", "table", "T, p, wind", "aqua"), S("c4", "S", "table", "T, p, wind", "magenta"),
+          K("S", "readings from every region")]},
+      {caption: "The centre combines them into one picture of the atmosphere.",
+        actions: [A("highlight", "S", "S"), A("label", "S", "S", {text: "pressure map"})]},
+      {caption: "A weather model runs on that picture and produces the forecast.",
+        actions: [A("reveal", "", "M"), A("reveal", "", "e5"), S("S", "M", "function", "forecast", "gray")]}]},
+  c: {title: "Without a cache vs with a cache", template: "two_worlds", hub: "",
+    nodes: [
+      {id: "r1", asset: "person", label: "User", sublabel: "asks for a page", color: "blue", group: "real"},
+      {id: "r2", asset: "database", label: "Database", sublabel: "slow", color: "orange", group: "real"},
+      {id: "i1", asset: "person", label: "User", sublabel: "asks for a page", color: "blue", group: "ideal"},
+      {id: "F", asset: "clock", label: "Cache", sublabel: "fast, in memory", color: "green", group: "ideal"},
+      {id: "db", asset: "database", label: "Database", sublabel: "slow", color: "orange", group: "ideal"}],
+    edges: [
+      {id: "e1", source: "r1", target: "r2", label: "every request", style: "solid", directed: true},
+      {id: "e3", source: "i1", target: "F", label: "request", style: "solid", directed: true},
+      {id: "e4", source: "F", target: "db", label: "only on a miss", style: "dashed", directed: true}],
+    groups: [{id: "real", label: "Without a cache"}, {id: "ideal", label: "With a cache"}], initially_hidden: [],
+    steps: [
+      {caption: "Without a cache, every request goes all the way to the slow database.",
+        actions: [S("r1", "r2", "envelope", "GET", "blue"), K("r2", "busy with repeats")]},
+      {caption: "With a cache, repeated requests are answered from memory.",
+        actions: [S("i1", "F", "envelope", "GET", "blue"), K("F", "hit: answer at once")]},
+      {caption: "Only a miss reaches the database, and the answer is kept for next time.",
+        actions: [S("F", "db", "envelope", "miss", "green"), A("highlight", "F", "F")]}]},
+  d: {title: "Two classes vote on a field trip", template: "grid", hub: "",
+    nodes: [
+      ...[1, 2, 3].map(i => ({id: "a" + i, asset: "person", label: "Student " + i, sublabel: "Class A", color: "blue", group: ""})),
+      ...[4, 5, 6].map(i => ({id: "a" + i, asset: "person", label: "Student " + i, sublabel: "Class B", color: "orange", group: ""})),
+      {id: "doc", asset: "document", label: "Ballot", sublabel: "museum or park", color: "gray", group: ""},
+      {id: "agg", asset: "scale", label: "Result", sublabel: "", color: "violet", group: ""}],
+    edges: [], groups: [], initially_hidden: [],
+    steps: [
+      {caption: "Class A mostly votes for the museum.",
+        actions: [1, 2, 3].map(i => A("label", "", "a" + i, {text: i === 3 ? "park" : "museum"}))},
+      {caption: "Class B mostly votes for the park: the split follows the classes.",
+        actions: [4, 5, 6].map(i => A("label", "", "a" + i, {text: i === 6 ? "museum" : "park"}))},
+      {caption: "A single overall tally hides this; per-class results show it.",
+        actions: [A("highlight", "", "agg"), A("label", "", "agg", {text: "A: museum, B: park"})]}]},
+  f: {title: "Training pipeline", template: "pipeline", hub: "",
+    nodes: [
+      {id: "d", asset: "database", label: "Raw data", sublabel: "", color: "blue", group: ""},
+      {id: "p", asset: "gear", label: "Preprocess", sublabel: "normalise", color: "gray", group: ""},
+      {id: "m", asset: "brain", label: "Model", sublabel: "", color: "violet", group: ""},
+      {id: "e", asset: "magnifier", label: "Evaluate", sublabel: "", color: "aqua", group: ""},
+      {id: "o", asset: "check", label: "Deploy", sublabel: "", color: "green", group: ""}],
+    edges: [["d", "p"], ["p", "m"], ["m", "e"], ["e", "o"]].map(([s, t], i) => ({id: "e" + i, source: s, target: t, label: i === 1 ? "features" : "", style: "solid", directed: true})),
+    groups: [], initially_hidden: [], steps: []},
+};
+
+const ctl = {};
+for (const k in DEMOS) ctl[k] = Scenes.render(document.getElementById("d-" + k), DEMOS[k]);
+// assets grid with colour switch
+const col = document.getElementById("col");
+col.innerHTML = Scenes.COLORS.map(c => `<option>${c}</option>`).join("");
+const drawAssets = () => document.getElementById("assets").innerHTML =
+  Scenes.ASSETS.map(a => `<div class="cell">${Scenes.icon(a, col.value)}${a}</div>`).join("");
+col.onchange = drawAssets; drawAssets();
+
+document.getElementById("theme").onclick = () => {
+  const d = document.documentElement, dark = d.dataset.theme === "dark" || (!d.dataset.theme && matchMedia("(prefers-color-scheme: dark)").matches);
+  d.dataset.theme = dark ? "light" : "dark";
+};
+
+// topic map
+const subs = [
+  {id: "s1", name: "Functions", group: "Foundations", prerequisites: []},
+  {id: "s2", name: "Limits", group: "Foundations", prerequisites: ["s1"]},
+  {id: "s3", name: "Derivatives", group: "Differentiation", prerequisites: ["s2"]},
+  {id: "s4", name: "Chain rule", group: "Differentiation", prerequisites: ["s3"]},
+  {id: "s5", name: "Areas and sums", group: "Integration", prerequisites: ["s1"]},
+  {id: "s6", name: "Integrals", group: "Integration", prerequisites: ["s2", "s5"]},
+  {id: "s7", name: "Fundamental theorem", group: "Applications", prerequisites: ["s4", "s6"]},
+  {id: "s8", name: "Differential equations", group: "Applications", prerequisites: ["s7"]}];
+const lv = {s1: 5, s2: 4, s3: 3, s4: 2, s5: 4, s6: 1, s7: 0, s8: 0};
+let focus = "s6";
+const drawMap = () => Scenes.topicMap(document.getElementById("d-map"), subs, lv, focus, id => {
+  focus = id; document.getElementById("map-out").textContent = "clicked " + id; drawMap();
+}, {target: 4});
+drawMap();
+
+// playground
+const pg = document.getElementById("pg");
+pg.value = JSON.stringify(DEMOS.a, null, 1);
+document.getElementById("pg-go").onclick = () => {
+  const err = document.getElementById("pg-err");
+  try { ctl.pg && ctl.pg.destroy(); ctl.pg = Scenes.render(document.getElementById("d-pg"), JSON.parse(pg.value)); err.textContent = ""; }
+  catch (e) { err.textContent = e.message; }
+};
+window.__ctl = ctl;
+</script>
+</body>
+</html>

@@ -1,0 +1,980 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Help Me Learn</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🦉</text></svg>">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/dompurify@3.1.6/dist/purify.min.js"></script>
+<style>
+:root{--bg:#f6f5f2;--panel:#fff;--ink:#191919;--ink2:#666;--line:#e4e2dc;--accent:#257de0;--accent-soft:#e8f1fc;
+ --good:#008a17;--warn:#b26b00;--bad:#c62828;--user:#eef3ea;--radius:12px;--scroll:#86827b;
+ color-scheme:light dark;accent-color:var(--accent)}
+@media (prefers-color-scheme:dark){:root{--bg:#121212;--panel:#191919;--ink:#efefef;--ink2:#9c9c9c;--line:#2e2e2e;
+ --accent:#338ced;--accent-soft:#1c2a3a;--good:#0aac23;--warn:#d28e05;--bad:#eb6263;--user:#1f2a1d;--scroll:#6b6b6b}}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body:has(#course:not([hidden])){overflow:hidden}
+body{margin:0;font:15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif;background:var(--bg);color:var(--ink)}
+button{font:inherit;cursor:pointer;border:1px solid var(--line);background:var(--panel);color:var(--ink);border-radius:8px;padding:6px 12px}
+button{transition:border-color .15s,background-color .15s,color .15s,filter .15s,transform .08s}
+button:hover:not(:disabled){border-color:var(--accent)}
+button:active:not(:disabled){transform:translateY(1px)}
+button.primary:hover:not(:disabled){filter:brightness(1.1)}
+button:disabled{opacity:.5;cursor:default}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+:is(button,a,input,select,textarea,summary,[tabindex]):focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+select{font:inherit;font-size:13px;min-height:30px;padding:3px 8px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink)}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}}
+header{display:flex;align-items:center;gap:12px;padding:10px 20px;border-bottom:1px solid var(--line);background:var(--panel);position:sticky;top:0;z-index:5}
+header h1{font-size:17px;margin:0;font-weight:650;white-space:nowrap}
+#crumb{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#cost{white-space:nowrap}
+header .sp{flex:1}
+a{color:var(--accent);text-underline-offset:2px}
+.muted{color:var(--ink2)}
+.small{font-size:13px}
+/* home */
+#home{max-width:820px;margin:40px auto;padding:0 20px}
+.drop{border:2px dashed var(--line);border-radius:var(--radius);padding:40px;text-align:center;background:var(--panel);cursor:pointer}
+.drop.over{border-color:var(--accent);background:var(--accent-soft)}
+.cards{display:grid;gap:12px;margin-top:24px}
+.ccard{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:14px 16px;display:flex;align-items:center;gap:14px;cursor:pointer;transition:border-color .15s}
+.ccard:hover{border-color:var(--accent)}
+.ccard .t{font-weight:600}
+.ccard .del{margin-left:auto;border-color:transparent;background:none;color:var(--ink2)}
+.ccard .del:hover:not(:disabled){border-color:var(--bad);color:var(--bad)}
+/* course */
+#course{display:grid;grid-template-columns:340px 1fr;grid-template-rows:100%;height:calc(100vh - 53px);overflow:hidden}
+aside{border-right:1px solid var(--line);overflow:auto;padding:16px;background:var(--panel)}
+main{display:flex;flex-direction:column;min-width:0;min-height:0;height:100%;overflow:hidden}
+.title{font-weight:650;font-size:16px;line-height:1.3}
+.csum{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.csum{cursor:pointer}.csum.open{-webkit-line-clamp:unset}
+.badge{display:inline-block;font-size:12px;padding:2px 8px;border-radius:99px;background:var(--accent-soft);color:var(--accent);font-weight:600;text-transform:uppercase;letter-spacing:.03em}
+.bar{height:8px;background:var(--line);border-radius:99px;overflow:hidden}
+.bar>i{display:block;height:100%;background:var(--accent);border-radius:99px}
+.sec{margin-top:18px}
+.sec h3{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--ink2);margin:0 0 8px}
+.group{font-size:12px;color:var(--ink2);margin:12px 0 4px;font-weight:600}
+.skill{display:grid;grid-template-columns:1fr auto;gap:2px 8px;padding:7px 8px;border-radius:8px;border:1px solid transparent;cursor:pointer}
+.skill:hover{background:var(--bg)}
+.skill.focus{border-color:var(--accent);background:var(--accent-soft)}
+.skill .n{font-size:14px;line-height:1.3;min-height:24px;border:none;background:none;padding:0;text-align:left;color:inherit;border-radius:4px;justify-self:start}
+.skill .lv{font-size:12px;color:var(--ink2);white-space:nowrap}
+.pips{display:flex;gap:3px;grid-column:1}
+.pips i{width:22px;height:6px;border-radius:2px;background:var(--line)}
+.pips i.on{background:var(--accent)}
+.pips i.tgt{box-shadow:inset 0 0 0 1px var(--accent)}
+.skill .acts{grid-row:1/3;grid-column:2;display:flex;align-items:center;gap:4px}
+.skill .acts button{padding:2px 8px;font-size:12px}
+.lvname{font-size:12px;color:var(--ink2);grid-column:1}
+.stats{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.stat{background:var(--bg);border-radius:8px;padding:8px 10px}
+.stat b{display:block;font-size:20px}
+.mis li{font-size:13px;margin-bottom:4px}
+/* chart */
+.chart{position:relative}
+.chart svg{display:block;width:100%;height:120px}
+.tip{position:absolute;pointer-events:none;background:var(--ink);color:var(--panel);font-size:12px;padding:4px 8px;border-radius:6px;white-space:nowrap;transform:translate(-50%,-110%);display:none}
+/* tabs + chat */
+.tabs{display:flex;gap:4px;padding:10px 20px 0;border-bottom:1px solid var(--line);background:var(--panel)}
+.tabs button{border:none;border-bottom:2px solid transparent;border-radius:0;background:none;padding:8px 14px}
+.tabs button.on{border-bottom-color:var(--accent);color:var(--accent);font-weight:600}
+#chat,#lesson{flex:1;min-height:0;overflow:auto;padding:20px}
+.msgs{max-width:820px;margin:0 auto;display:flex;flex-direction:column;gap:14px}
+.msg{padding:12px 16px;border-radius:var(--radius);max-width:92%}
+.msg.assistant{background:var(--panel);border:1px solid var(--line);align-self:flex-start}
+.msg.user{background:var(--user);align-self:flex-end;white-space:pre-wrap}
+.msg p:first-child{margin-top:0}.msg p:last-child{margin-bottom:0}
+.msg .cmd{font-size:12px;color:var(--ink2);font-style:italic}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}
+.chip{font-size:12px;padding:2px 8px;border-radius:99px;border:1px solid var(--line)}
+.chip.correct{color:var(--good);border-color:var(--good)}
+.chip.partial{color:var(--warn);border-color:var(--warn)}
+.chip.incorrect{color:var(--bad);border-color:var(--bad)}
+.chip.up{background:var(--accent-soft);color:var(--accent);border-color:var(--accent)}
+.chip.down{color:var(--bad)}
+.gnote{font-size:13px;color:var(--ink2);margin:-4px 0 8px}
+.diagram{margin:12px 0;padding:12px;background:var(--bg);border-radius:8px;overflow:auto;text-align:center}
+.diagram svg{max-width:100%;height:auto}
+.figs{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+.figs figure{margin:0;cursor:zoom-in;text-align:center}
+.figs img{height:150px;border:1px solid var(--line);border-radius:6px;background:#fff}
+.figs figcaption{font-size:12px;color:var(--ink2)}
+pre.ascii{font:13px/1.35 ui-monospace,Menlo,monospace;background:var(--bg);padding:10px;border-radius:8px;overflow:auto;margin:0}
+.typing{color:var(--ink2);font-style:italic}
+.composer{border-top:1px solid var(--line);background:var(--panel);padding:10px 20px 14px}
+.composer .inner{max-width:820px;margin:0 auto}
+.cmds{display:flex;gap:6px;margin-bottom:8px;flex-wrap:wrap}
+.cmds button{font-size:13px;padding:4px 10px}
+.row{display:flex;gap:8px;align-items:flex-end}
+textarea{flex:1;resize:none;min-height:46px;max-height:200px;font:inherit;padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--ink)}
+#mic{width:46px;height:46px;border-radius:50%;padding:0;display:grid;place-items:center;color:var(--ink2);flex:none}
+#mic:hover:not(:disabled){color:var(--accent)}
+#mic.rec{background:var(--bad);border-color:var(--bad);color:#fff;animation:pulse 1.2s infinite}
+@keyframes pulse{50%{opacity:.6}}
+#send{height:46px}
+.lesson{max-width:820px;margin:0 auto;background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:20px 26px}
+.lesson h2{font-size:18px}
+.lhead{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:6px}
+.err{color:var(--bad)}
+.part{border:1px solid var(--line);border-radius:10px;padding:8px 10px;margin-bottom:6px;cursor:pointer}
+.part:hover{border-color:var(--accent)}
+.part.cur{border-color:var(--accent);background:var(--accent-soft);cursor:default}
+.part .ph{display:block}
+.part .pt{flex:1;font-size:14px;font-weight:600;line-height:1.3}
+.part .pm{display:block;font-size:12px;color:var(--ink2);margin-top:2px}
+.part .bar{height:5px;margin-top:6px}
+.part.app .pt{font-weight:500;color:var(--ink2)}
+.costs{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:14px 16px;margin-top:24px}
+.costs table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}
+.costs td,.costs th{padding:4px 6px;border-bottom:1px solid var(--line);text-align:left}
+.costs td.r,.costs th.r{text-align:right;font-variant-numeric:tabular-nums}
+.costs input{width:80px;font:inherit;padding:3px 6px;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--ink)}
+.banner{padding:8px 12px;border-radius:8px;margin-top:8px;font-size:13px;border:1px solid var(--warn);color:var(--warn)}
+.banner.bad{border-color:var(--bad);color:var(--bad)}
+.scene{margin:12px 0}
+#mapview{flex:1;min-height:0;overflow:auto;padding:20px}
+#lightbox{position:fixed;inset:0;background:rgba(0,0,0,.75);display:none;align-items:center;justify-content:center;z-index:20;cursor:zoom-out}
+#lightbox img{max-width:92vw;max-height:92vh;background:#fff;border-radius:6px}
+.spinner{display:inline-block;width:16px;height:16px;border:2px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:spin 1s linear infinite;vertical-align:-3px;margin-right:6px}
+@keyframes spin{to{transform:rotate(360deg)}}
+/* thin themed scrollbars */
+*{scrollbar-width:thin;scrollbar-color:var(--scroll) transparent}  /* thumb >= 3:1 against the page */
+textarea{overflow-y:hidden}
+/* stage: one screen at a time */
+#stage{flex:1;min-height:0;display:flex;flex-direction:column;padding:16px 20px 18px;overflow:hidden}
+.steps{display:flex;gap:6px;align-items:center;justify-content:center;flex-wrap:wrap;margin-bottom:10px;font-size:13px;color:var(--ink2)}
+.steps span{padding:3px 10px;border-radius:99px;border:1px solid var(--line)}
+.steps span.on{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
+.steps span.done{color:var(--accent);border-color:var(--accent)}
+.steps i{width:14px;height:1px;background:var(--line)}
+.topicline{text-align:center;font-size:13px;color:var(--ink2);margin-bottom:10px}
+.screen{flex:1;min-height:0;width:100%;max-width:900px;margin:0 auto;background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:24px 32px;overflow:hidden;display:flex;flex-direction:column}
+.screen.card{overflow:auto;max-width:780px;font-size:16px}
+.screen.card.center{justify-content:center;text-align:center}
+.slide{flex:1;min-height:0;overflow:hidden;display:flex;flex-direction:column}
+.slide h2{margin:0 0 12px;font-size:1.45em;line-height:1.25}
+.slide .body{font-size:1.12em}
+.slide .body p:first-child{margin-top:0}
+.slide .vis{flex:1;min-height:0;display:flex;flex-direction:column;justify-content:safe center;overflow-y:auto;max-height:100%}  /* safe: a tall diagram never loses its top */
+.slide .vis .scene{margin:6px 0}
+.slide.withvis{display:grid;grid-template-columns:minmax(240px,38%) 1fr;grid-template-rows:minmax(0,1fr);gap:28px;align-items:center}
+.slide.withvis .txt{align-self:start;min-height:0;overflow:hidden}
+.slide .vis .sc-stage svg{max-height:calc(100vh - 560px);min-height:200px;width:100%}
+.slide.withvis .vis{align-self:stretch}  /* the column is the slide's height; anything taller scrolls inside it, never clipped */
+.slide .vis .scene{min-width:0}
+.slide .vis img{max-height:100%;max-width:100%;object-fit:contain;border:1px solid var(--line);border-radius:6px;background:#fff;cursor:zoom-in}
+.slide .kicker{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--accent);font-weight:600;margin-bottom:6px}
+.slidenav{display:flex;align-items:center;gap:10px;max-width:900px;width:100%;margin:10px auto 0}
+.slidenav .dots{flex:1;display:flex;gap:6px;justify-content:center}
+.slidenav .dots{gap:0}
+.slidenav .dots button{width:24px;height:24px;padding:0;border:none;background:none;display:grid;place-items:center;border-radius:50%}
+.slidenav .dots button::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--scroll);transition:background-color .15s,transform .15s}
+.slidenav .dots button:hover::before{transform:scale(1.3)}
+.slidenav .dots button.on::before{background:var(--accent)}
+.say{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.say.on{background:var(--accent-soft);border-color:var(--accent);color:var(--accent)}
+.voices{display:grid;gap:2px;margin-top:6px}.vrow{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:4px 0;border-bottom:1px solid var(--line)}.vrow .say{font-size:13px;padding:3px 10px}
+.screen.card{position:relative}.screen.card > .say{position:absolute;top:14px;right:14px;font-size:13px;padding:4px 10px}
+.screen.card > .msg{padding-right:96px!important}
+.linkbtn{border:none;background:none;color:var(--ink2);text-decoration:underline;text-underline-offset:3px;padding:6px 8px}
+.linkbtn:hover:not(:disabled){color:var(--accent)}
+#askbtn{position:fixed;z-index:30;display:none;font-size:13px;padding:4px 10px;box-shadow:0 2px 8px rgba(0,0,0,.15)}
+#askpop{position:fixed;z-index:31;display:none;width:min(420px,92vw);max-height:70vh;overflow:auto;background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:14px;box-shadow:0 8px 28px rgba(0,0,0,.2)}
+#askpop blockquote{margin:0 0 8px;padding:4px 10px;border-left:3px solid var(--accent);color:var(--ink2);font-size:13px;max-height:90px;overflow:auto}
+#askpop textarea{width:100%;min-height:60px}
+#settings{max-width:820px;margin:40px auto;padding:0 20px}
+.prov{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:14px 16px;margin-top:12px;display:grid;grid-template-columns:auto 1fr;gap:4px 12px;align-items:start}
+.prov.on{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+.prov input[type=radio]{margin-top:4px;width:16px;height:16px;accent-color:var(--accent)}
+.prov .body{display:flex;flex-direction:column;gap:6px}
+.prov .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.prov .row.small > span{min-width:170px}
+.prov input[type=password],.prov select{font:inherit;padding:5px 8px;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--ink)}
+.prov input[type=password]{flex:1;min-width:220px}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--bad);margin-right:6px}
+.dot.ok{background:var(--good)}
+.prov code{font-size:12px;background:var(--bg);padding:2px 6px;border-radius:4px}
+@media (max-width:860px){  /* narrow: the tutor first at full height, the learning path below it, the page scrolls */
+ body:has(#course:not([hidden])){overflow:auto}
+ #course{grid-template-columns:1fr;grid-template-rows:auto auto;height:auto;overflow:visible}
+ main{order:-1;height:calc(100dvh - 53px)}
+ aside{border-right:none;border-top:1px solid var(--line)}
+ #stage{padding:12px 12px 14px}.screen{padding:18px 18px}.composer{padding:10px 12px 12px}
+ .slide.withvis{grid-template-columns:1fr;grid-template-rows:auto minmax(0,1fr);gap:12px}
+ header{padding:10px 12px;gap:8px}#crumb{display:none}#cost{font-size:12px;overflow:hidden;text-overflow:ellipsis;min-width:0}
+ .tabs{padding:6px 8px 0;overflow-x:auto;scrollbar-width:none}.tabs button{padding:8px 10px;white-space:nowrap}
+ .slidenav button{white-space:nowrap}.slidenav{gap:4px 6px;flex-wrap:wrap}.slidenav .dots{order:-1;flex-basis:100%}.slidenav #skipS{margin-left:auto}}
+</style>
+</head>
+<body>
+<header>
+  <h1 id="brand" style="cursor:pointer">Help Me Learn</h1>
+  <span id="crumb" class="muted small"></span>
+  <span class="sp"></span>
+  <span id="cost" class="muted small"></span>
+  <button id="settingsBtn" type="button" title="Choose which account runs the tutor">Settings</button>
+</header>
+<section id="settings" hidden></section>
+
+<section id="home">
+  <div id="drop" class="drop" tabindex="0" role="button" aria-label="Upload a PDF">
+    <div style="font-size:18px;font-weight:600">Drop a document here, or click to choose one</div>
+    <div class="muted small" style="margin-top:6px">PDF, Markdown, Word (.docx), text, a LaTeX file, or a whole LaTeX project (drop the folder or a .zip). I'll map it into a learning path one part at a time, check what you already know, and tutor you to mastery.</div>
+    <div style="margin-top:12px"><button id="folderBtn" type="button">Choose a LaTeX project folder…</button></div>
+    <input id="file" type="file" accept=".pdf,.md,.markdown,.txt,.tex,.zip,.docx" multiple hidden>
+    <input id="folder" type="file" webkitdirectory hidden>
+  </div>
+  <div id="upstatus" class="small" style="margin-top:12px"></div>
+  <div class="cards" id="cards"></div>
+  <div class="costs" id="costs"></div>
+</section>
+
+<section id="course" hidden>
+  <aside id="side"></aside>
+  <main>
+    <div class="tabs" role="tablist">
+      <button id="tabStage" class="on" role="tab">Tutor</button>
+      <button id="tabChat" role="tab">Conversation</button>
+      <button id="tabLesson" role="tab">Explanation</button>
+      <button id="tabMap" role="tab">Map</button>
+    </div>
+    <div id="stage"></div>
+    <div id="chat" hidden><div class="msgs" id="msgs"></div></div>
+    <div id="lesson" hidden></div>
+    <div id="mapview" hidden></div>
+    <div class="composer" id="composer">
+      <div class="inner">
+        <div class="cmds">
+          <button data-cmd="harder" title="Ask harder questions">Harder</button>
+          <button data-cmd="easier" title="Ask easier questions">Easier</button>
+          <button data-cmd="just tell me" title="Get the answer to the current question, then a new question on the same idea">Just tell me</button>
+          <button id="progressBtn" title="Show the skill map">Show progress</button>
+        </div>
+        <div class="row">
+          <button id="mic" title="Record your answer (local Whisper transcription)" aria-label="Record voice"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v4M8 21h8"/></svg></button>
+          <textarea id="input" rows="1" aria-label="Your answer" placeholder="Type your answer… (Enter to send, Shift+Enter for a new line)"></textarea>
+          <button id="send" class="primary">Send</button>
+        </div>
+        <div id="status" class="small muted" style="margin-top:6px;min-height:18px" aria-live="polite"></div>
+      </div>
+    </div>
+  </main>
+</section>
+<div id="lightbox"><img alt=""></div>
+<button id="askbtn" class="primary">Ask about this</button>
+<div id="askpop" role="dialog" aria-label="Ask about the highlighted text"></div>
+
+<script src="/static/scenes.js"></script>
+<script type="module">
+import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.esm.min.mjs";
+const dark = matchMedia("(prefers-color-scheme: dark)").matches;
+mermaid.initialize({startOnLoad: false, theme: dark ? "dark" : "neutral", securityLevel: "strict"});
+
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const PLAN = {claude_plan: "Claude plan", chatgpt_plan: "ChatGPT plan"};
+let BACKEND = "claude_api";   // who runs the model calls; set from /api/costs
+const costLabel = usd => PLAN[BACKEND] ? `On your ${PLAN[BACKEND]}` : `API spend: $${usd.toFixed(3)}`;
+let C = null, busy = false, localCards = [];   // localCards: "show progress" snapshots (not persisted)
+
+async function api(path, opts = {}) {
+  const r = await fetch(path, opts);
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.detail || `Request failed (${r.status})`);
+  return j;
+}
+const post = (path, body) => api(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+
+// ---------- markdown + math
+function md(text) {
+  const maths = [];
+  // Pandoc rule: inline $..$ must hug its content and the closing $ can't precede a digit ("$60k-$100k" is money); \$ is a literal $
+  text = String(text || "").replace(/\\\$/g, "@@D@@")
+    .replace(/\$\$[\s\S]+?\$\$|\$(?=\S)[^$\n]*?\S\$(?!\d)|\$\S\$(?!\d)/g, m => { maths.push(m); return `@@M${maths.length - 1}@@`; });
+  let html = DOMPurify.sanitize(marked.parse(text));
+  html = html.replace(/@@D@@/g, "$");
+  return html.replace(/@@M(\d+)@@/g, (_, i) => {
+    const m = maths[i], d = m.startsWith("$$");
+    try { return katex.renderToString(m.slice(d ? 2 : 1, d ? -2 : -1), {displayMode: d, throwOnError: false, macros: {...(C?.macros || {})}}); }
+    catch { return esc(m); }
+  });
+}
+
+// ---------- mermaid with one automatic repair attempt
+const svgCache = new Map(); let mid = 0;
+async function renderDiagram(el, code) {
+  if (svgCache.has(code)) { el.innerHTML = svgCache.get(code); return; }
+  const orig = code;
+  code = localStorage.getItem("mmfix:" + orig) || code.replace(/^```(?:mermaid)?\s*|```\s*$/g, "");
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await mermaid.parse(code);
+      const {svg} = await mermaid.render("mm" + (++mid), code);
+      if (attempt) try { localStorage.setItem("mmfix:" + orig, code); } catch {}  // repair once, not on every reload
+      svgCache.set(el.dataset.code, svg); el.innerHTML = svg; if (el.closest("#msgs")) stick(); return;
+    } catch (e) {
+      document.querySelectorAll(`#dmm${mid}`).forEach(n => n.remove());
+      if (attempt) break;
+      try { code = (await post("/api/fix-diagram", {code, error: String(e.message || e)})).code; } catch { break; }
+    }
+  }
+  el.innerHTML = `<span class="muted small">(diagram could not be drawn)</span>`;
+}
+function hydrate(root) {
+  renderScenes(root);
+  root.querySelectorAll(".diagram[data-code]:not([data-done])").forEach(el => { el.dataset.done = 1; renderDiagram(el, el.dataset.code); });
+}
+const figs = pages => pages?.length ? `<div class="figs">${pages.map(p =>
+  `<figure data-page="${p}"><img loading="lazy" src="/api/courses/${C.id}/page/${p}.png" alt="Page ${p} of the PDF"><figcaption>PDF page ${p}</figcaption></figure>`).join("")}</div>` : "";
+const sceneBox = (visual, key) => visual ? `<div class="scene" data-scene="${esc(key)}"><span class="spinner"></span><span class="muted small">Drawing the diagram…</span></div>` : "";
+const sceneCache = new Map();
+async function renderScenes(root) {
+  for (const el of root.querySelectorAll(".scene[data-scene]:not([data-done])")) {
+    el.dataset.done = 1;
+    const key = el.dataset.scene, [dk, di] = key.slice(6).split("|");
+    const body = key.startsWith("slide:") ? {deck: dk, slide: +di} : key.startsWith("lesson:") ? {lesson: key.slice(7)} : {msg: +key.slice(4)};
+    try {
+      const ck = C.id + key;
+      if (!sceneCache.has(ck)) sceneCache.set(ck, post(`/api/courses/${C.id}/scene`, body).then(r => r.scene));
+      const sc = await sceneCache.get(ck);
+      if (!sc || !window.Scenes) throw new Error("nothing to draw");
+      el.innerHTML = ""; Scenes.render(el, sc, {}); if (el.closest("#msgs")) stick(); if (el.closest(".slide")) fitSlide();
+    } catch (e) { sceneCache.delete(C.id + key); el.innerHTML = `<span class="muted small">(diagram could not be drawn: ${esc(e.message)})</span>`; }
+  }
+}
+const diagram = code => code ? `<div class="diagram" data-code="${esc(code)}"><span class="spinner"></span></div>` : "";
+
+// ---------- home
+async function showHome() {
+  C = null; location.hash = "";
+  $("#home").hidden = false; $("#course").hidden = true; $("#settings").hidden = true; $("#crumb").textContent = ""; $("#cost").textContent = "";
+  const list = await api("/api/courses");
+  $("#cards").innerHTML = list.length ? `<h3 class="muted small" style="margin:0">YOUR COURSES</h3>` + list.map(c => `
+    <div class="ccard" data-id="${c.id}" tabindex="0">
+      <div style="flex:1"><div class="t">${esc(c.title)}</div><div class="muted small">${esc(c.filename)} · ${c.parts > 1 ? c.parts + " parts · " : ""}$${c.cost.toFixed(2)} spent${c.due ? ` · <b>${c.due} due for review</b>` : ""}</div>
+      <div class="bar" style="margin-top:8px;max-width:320px"><i style="width:${c.overall}%"></i></div></div>
+      <b>${c.overall}%</b><button class="del" data-del="${c.id}" aria-label="Delete course">Delete</button></div>`).join("") : "";
+  showCosts();
+}
+async function showCosts(data) {
+  const k = data || await api("/api/costs"), pct = k.budget ? Math.min(100, 100 * k.spent / k.budget) : 100;
+  BACKEND = k.backend;
+  $("#costs").innerHTML = `<h3 class="muted small" style="margin:0 0 8px">API COSTS · ${esc(k.month)}</h3>
+    ${PLAN[k.backend] ? `<div class="small" style="margin-bottom:10px">The tutor runs on your <b>${PLAN[k.backend]}</b>, so it doesn't cost per token. This budget only applies when you use an Anthropic API key (<a href="#settings">Settings</a>).</div>` : ""}
+    <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap"><b>$${k.spent.toFixed(2)}</b><span class="muted small">of</span>
+      <label class="small">$<input id="budget" type="number" min="0" max="1000" step="1" value="${k.budget}"> monthly budget</label>
+      <div class="bar" style="flex:1;min-width:120px"><i style="width:${pct}%;${k.warn ? "background:var(--warn)" : ""}"></i></div></div>
+    ${k.blocked ? `<div class="banner bad">Budget reached: new requests are refused until next month or until you raise the budget.</div>`
+      : k.warn ? `<div class="banner">Over 80% of this month's budget used.</div>` : ""}
+    <div class="small muted" style="margin-top:6px">Every request is logged with its tokens and cost (list prices). A request that could push the month over budget is refused before it is sent. All time: $${k.all_time.toFixed(2)}.</div>
+    ${Object.keys(k.by_op).length ? `<table><tr><th>Operation</th><th class="r">Calls</th><th class="r">Avg</th><th class="r">Total</th></tr>
+      ${Object.entries(k.by_op).map(([op, o]) => `<tr><td>${esc(op)}</td><td class="r">${o.calls}</td><td class="r">$${o.avg.toFixed(4)}</td><td class="r">$${o.usd.toFixed(3)}</td></tr>`).join("")}</table>` : ""}`;
+  $("#budget").onchange = async e => showCosts(await post("/api/costs", {monthly_budget: +e.target.value}));
+}
+$("#cards").onclick = async e => {
+  const del = e.target.closest("[data-del]");
+  if (del) { e.stopPropagation(); if (confirm("Delete this course and all its progress?")) { await api(`/api/courses/${del.dataset.del}`, {method: "DELETE"}); showHome(); } return; }
+  const card = e.target.closest(".ccard"); if (card) openCourse(card.dataset.id);
+};
+$("#cards").onkeydown = e => { if (e.key === "Enter" && e.target.closest(".ccard")) openCourse(e.target.closest(".ccard").dataset.id); };
+$("#brand").onclick = showHome;
+const drop = $("#drop");
+drop.onclick = e => { if (!e.target.closest("#folderBtn")) $("#file").click(); };
+$("#folderBtn").onclick = () => $("#folder").click();
+$("#folder").onchange = e => e.target.files.length && upload([...e.target.files].filter(f => /\.(tex|md|txt)$/i.test(f.name)));
+drop.onkeydown = e => { if (e.key === "Enter" || e.key === " ") $("#file").click(); };
+drop.ondragover = e => { e.preventDefault(); drop.classList.add("over"); };
+drop.ondragleave = () => drop.classList.remove("over");
+drop.ondrop = async e => {
+  e.preventDefault(); drop.classList.remove("over");
+  const files = [];
+  async function walk(entry, path) {   // dropped folders (LaTeX projects) keep their relative paths
+    if (entry.isFile) { const f = await new Promise(r => entry.file(r)); if (/\.(tex|md|txt|pdf|zip|docx|markdown)$/i.test(f.name)) files.push([f, path + f.name]); }
+    else if (entry.isDirectory) { const rd = entry.createReader(); let batch;
+      while ((batch = await new Promise(r => rd.readEntries(r))).length) for (const x of batch) await walk(x, path + entry.name + "/"); }
+  }
+  for (const it of e.dataTransfer.items) { const en = it.webkitGetAsEntry?.(); if (en) await walk(en, ""); }
+  if (files.length) upload(files.map(([f, p]) => Object.assign(f, {rel: p})));
+};
+$("#file").onchange = e => e.target.files.length && upload([...e.target.files]);
+async function upload(list) {
+  const st = $("#upstatus"), name = list.length > 1 ? `${list.length} files` : list[0].name;
+  if (!list.length) return;
+  st.innerHTML = `<span class="spinner"></span>Reading “${esc(name)}”, finding its structure and mapping the first part into a learning path… (usually 20-60 s)`;
+  const fd = new FormData(); list.forEach(f => fd.append("files", f, f.rel || f.webkitRelativePath || f.name));
+  try {
+    const c = await api("/api/courses", {method: "POST", body: fd});
+    st.textContent = ""; $("#file").value = ""; $("#folder").value = "";
+    await openCourse(c.id, true);
+  } catch (e) { st.innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+}
+
+// ---------- course
+async function openCourse(id, fresh = false) {
+  C = await api(`/api/courses/${id}`); localCards = [];
+  location.hash = id;
+  $("#home").hidden = true; $("#course").hidden = false; $("#settings").hidden = true;
+  showTab("stage"); render(); maybeStart();
+}
+function maybeStart() { if (C.chapter && C.phase === "diagnostic" && !C.started.includes(C.chapter)) send("", "start"); }
+let poll = null;
+function render() {
+  $("#crumb").textContent = "· " + C.title;
+  $("#cost").textContent = costLabel(C.cost);
+  renderSide(); renderChat(); if (!$("#stage").hidden) renderStage();
+  if (!$("#mapview").hidden) renderMap();
+  // a part is being mapped in the background: poll until it's ready
+  clearTimeout(poll);
+  if (C.chapters.some(ch => ch.status === "expanding")) poll = setTimeout(async () => {
+    const id = C.id, before = C.chapter; const c = await api(`/api/courses/${id}`).catch(() => null);
+    if (!c || C?.id !== id || busy) { if (C?.id === id) render(); return; }
+    C = c; render(); if (C.chapter !== before) maybeStart();
+  }, 2500);
+}
+const PART = id => { const ch = C.chapters.find(x => x.id === id); return ch ? (ch.name || ch.title) : id; };
+async function openPart(id) {
+  if (busy || id === C.chapter) return;
+  try { C = await post(`/api/courses/${C.id}/chapter`, {chapter: id}); showTab("chat"); render(); maybeStart(); }
+  catch (e) { $("#status").innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+}
+
+const PHASE = {diagnostic: "Diagnostic", teaching: "Learning", final: "Final assessment", complete: "Mastered"};
+function partProgress(ch) {
+  const ss = C.map.subskills.filter(s => s.chapter === ch.id);
+  return ss.length ? Math.round(100 * ss.reduce((a, s) => a + C.levels[s.id], 0) / (5 * ss.length)) : 0;
+}
+function renderParts() {
+  if (C.chapters.length < 2) return "";
+  return `<div class="sec"><h3>Parts</h3>${C.chapters.map(ch => {
+    const st = ch.status === "expanding" ? `<span class="spinner"></span>mapping…` : ch.status === "error" ? `<span class="err" title="${esc(ch.error)}">failed – click to retry</span>`
+      : ch.done ? "✓ passed" : ch.status === "ready" ? `${partProgress(ch)}%` : `not opened · ~$${ch.estimate.toFixed(2)} to map`;
+    return `<div class="part ${ch.id === C.chapter ? "cur" : ""} ${ch.appendix ? "app" : ""}" data-part="${ch.id}" ${ch.id === C.chapter ? 'aria-current="true"' : 'tabindex="0" role="button"'} title="${esc(ch.summary || ch.title)}">
+      <div class="ph"><span class="pt">${esc(ch.name || ch.title)}${ch.appendix ? " (appendix)" : ""}</span><span class="pm">${st}</span></div>
+      ${ch.status === "ready" ? `<div class="bar"><i style="width:${partProgress(ch)}%"></i></div>` : ""}</div>`;
+  }).join("")}<div class="small muted">Parts are mapped into topics only when you open them, so a long document never costs more than the parts you study.</div></div>`;
+}
+function renderDue() {
+  if (!C.due.length) return "";
+  const can = ["teaching", "complete"].includes(C.phase);
+  const name = sid => C.map.subskills.find(s => s.id === sid)?.name || sid;
+  return `<div class="sec"><h3>Due for review (${C.due.length})</h3>
+    <ul class="mis">${C.due.slice(0, 5).map(sid => `<li>${esc(name(sid))}</li>`).join("")}${C.due.length > 5 ? `<li>and ${C.due.length - 5} more</li>` : ""}</ul>
+    <button class="primary" id="reviewBtn" ${can && !busy ? "" : "disabled"}>Review now</button>
+    <div class="small muted" style="margin-top:6px">${can ? "Recall each topic from memory. One you get right comes back after a longer gap (1, 3, 7, 16, 35, 80 days); one you miss is asked again in the same session." : "Available after the diagnostic and outside the final assessment."}</div></div>`;
+}
+function renderSide() {
+  const ss = C.map.subskills.filter(s => s.chapter === C.chapter); let groups = "", last = null;
+  for (const s of ss) {
+    if (s.group !== last) { groups += `<div class="group">${esc(s.group)}</div>`; last = s.group; }
+    const lv = C.levels[s.id];
+    groups += `<div class="skill ${s.id === C.focus ? "focus" : ""}" data-sid="${s.id}" title="${esc(s.description)}">
+      <button class="n" type="button">${esc(s.name)}</button>
+      <div class="acts"><span class="lv">${lv}/5</span><button data-lesson="${s.id}" title="Read an explanation">Explain</button></div>
+      <div class="pips" aria-label="Level ${lv} of 5">${[1,2,3,4,5].map(i => `<i class="${i <= lv ? "on" : ""} ${i === C.target ? "tgt" : ""}"></i>`).join("")}</div>
+      <div class="lvname">${esc(C.level_names[lv])}${s.id === C.focus ? " · current focus" : ""}</div></div>`;
+  }
+  const graded = C.chat.flatMap(m => m.grades || []);
+  const correct = graded.filter(g => g.verdict === "correct").length;
+  const mis = C.misconceptions.slice(-5).reverse();
+  $("#side").innerHTML = `
+    <div class="title">${esc(C.title)}</div>
+    <div class="muted small csum" style="margin:4px 0 10px">${esc(C.chapters.find(c => c.id === C.chapter)?.summary || "")}</div>
+    <div style="display:flex;align-items:center;gap:10px"><span class="badge">${PHASE[C.phase]}</span>
+      <div class="bar" style="flex:1"><i style="width:${C.overall}%"></i></div><b>${C.overall}%</b></div>
+    <div class="small muted" style="margin-top:8px"><label for="target">Target level</label>
+      <select id="target">${[3,4,5].map(t => `<option ${t === C.target ? "selected" : ""} value="${t}">${t} · ${esc(C.level_names[t])}</option>`).join("")}</select></div>
+    <div class="sec"><h3>${C.chapters.length > 1 ? "This part: " + esc(PART(C.chapter)) : "Learning path"}</h3>${groups}
+      <div class="small muted" style="margin-top:6px">Click a topic to work on it next. Levels are earned: two independent correct answers (one from your own recall) per step.</div></div>
+    ${renderDue()}
+    <div class="sec"><h3>Mastery over time</h3><div class="chart" id="chart"></div></div>
+    <div class="sec"><h3>Answers</h3><div class="stats">
+      <div class="stat"><b>${graded.length}</b><span class="small muted">graded</span></div>
+      <div class="stat"><b>${graded.length ? Math.round(100 * correct / graded.length) : 0}%</b><span class="small muted">fully correct</span></div></div></div>
+    ${mis.length ? `<div class="sec"><h3>Misconceptions spotted</h3><ul class="mis">${mis.map(m => `<li>${esc(m.text)}</li>`).join("")}</ul></div>` : ""}
+    ${renderParts()}
+    ${C.kind === "pdf" ? `<div class="sec small"><a href="/api/courses/${C.id}/pdf" target="_blank">Open the source PDF</a></div>` : ""}`;
+  drawChart();
+  $("#reviewBtn")?.addEventListener("click", () => send("", "review"));
+}
+$("#side").onclick = e => {
+  if (e.target.closest(".csum")) { e.target.closest(".csum").classList.toggle("open"); return; }
+  const l = e.target.closest("[data-lesson]");
+  if (l) { e.stopPropagation(); openLesson(l.dataset.lesson); return; }
+  const pt = e.target.closest("[data-part]");
+  if (pt) { openPart(pt.dataset.part); return; }
+  const s = e.target.closest(".skill");
+  if (s && !busy) learnTopic(s.dataset.sid);
+};
+$("#side").onkeydown = e => { if ((e.key === "Enter" || e.key === " ") && e.target.matches("[data-part]")) { e.preventDefault(); e.target.click(); } };
+$("#side").onchange = async e => {
+  if (e.target.id === "target") { C = await post(`/api/courses/${C.id}/target`, {target: +e.target.value}); render(); }
+};
+
+function drawChart() {
+  const h = C.history, el = $("#chart");
+  if (h.length < 2) { el.innerHTML = `<div class="small muted">Your mastery curve appears after your first level changes.</div>`; return; }
+  const W = 300, H = 120, L = 36, R = 8, T = 8, B = 18;
+  const x = i => L + (W - L - R) * i / (h.length - 1), y = v => T + (H - T - B) * (1 - v / 100);
+  const pts = h.map((p, i) => `${x(i).toFixed(1)},${y(p.overall).toFixed(1)}`).join(" ");
+  const grid = [0, 50, 100].map(v => `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="var(--line)"/><text x="${L - 4}" y="${y(v) + 4}" text-anchor="end" font-size="10" fill="var(--ink2)">${v}%</text>`).join("");
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Overall mastery from ${h[0].overall}% to ${h.at(-1).overall}% over ${h.length} updates">
+    ${grid}<polyline points="${pts}" fill="none" stroke="var(--accent)" stroke-width="2" stroke-linejoin="round"/>
+    <circle id="dot" r="4" fill="var(--accent)" stroke="var(--panel)" stroke-width="2" style="display:none"/>
+    <rect x="${L}" y="0" width="${W - L - R}" height="${H}" fill="transparent" id="hit"/></svg><div class="tip" id="tip"></div>`;
+  const svg = el.querySelector("svg"), tip = $("#tip"), dot = el.querySelector("#dot");
+  svg.querySelector("#hit").onmousemove = e => {
+    const r = svg.getBoundingClientRect(), vx = (e.clientX - r.left) * W / r.width;
+    const i = Math.max(0, Math.min(h.length - 1, Math.round((vx - L) / (W - L - R) * (h.length - 1))));
+    dot.setAttribute("cx", x(i)); dot.setAttribute("cy", y(h[i].overall)); dot.style.display = "";
+    tip.style.display = "block"; tip.style.left = (x(i) * r.width / W) + "px"; tip.style.top = (y(h[i].overall) * r.height / H) + "px";
+    tip.textContent = `${h[i].overall}% · ${new Date(h[i].ts * 1000).toLocaleString([], {dateStyle: "short", timeStyle: "short"})}`;
+  };
+  svg.querySelector("#hit").onmouseleave = () => { tip.style.display = "none"; dot.style.display = "none"; };
+}
+
+const NAME = id => C.map.subskills.find(s => s.id === id)?.name || id;
+function eventChips(m) {
+  const g = (m.grades || []).map(g => `<span class="chip ${g.verdict}" title="${esc(g.note)}">Your answer: ${g.verdict} · ${esc(NAME(g.subskill_id))}</span>`);
+  const ev = (m.events || []).map(e => e.phase ? `<span class="chip up">Phase: ${PHASE[e.phase]}</span>`
+    : `<span class="chip ${e.to > e.from ? "up" : "down"}" title="${esc(e.why)}">${esc(NAME(e.sid))}: level ${e.from} → ${e.to}</span>`);
+  const notes = (m.grades || []).filter(g => g.note).map(g => `<div class="gnote">${esc(g.note)}</div>`).join("");
+  return (g.length || ev.length ? `<div class="chips">${g.join("")}${ev.join("")}</div>` : "") + notes;
+}
+function msgBody(m, dropQuestion = false) {
+  // visuals go before the closing question, so every tutor message still ends on the question
+  const t = document.createElement("div"); t.innerHTML = md(m.content);
+  if (dropQuestion && t.children.length > 1 && t.lastElementChild.textContent.trim().endsWith("?")) t.lastElementChild.remove();  // slides replaced it
+  const extra = (m.scene || m.visual ? sceneBox(m.visual || "x", "msg:" + m.i) : "") + diagram(m.diagram) + figs(m.pages), last = t.lastElementChild;
+  if (extra && last && t.children.length > 1) last.insertAdjacentHTML("beforebegin", extra); else t.insertAdjacentHTML("beforeend", extra);
+  return eventChips(m) + t.innerHTML;
+}
+function renderChat() {
+  const items = C.chat.map((m, i) => ({...m, i})).concat(localCards).sort((a, b) => a.ts - b.ts || (a.i ?? 1e9) - (b.i ?? 1e9));
+  $("#msgs").innerHTML = items.map(m => {
+    if (m.role === "card") return `<div class="msg assistant"><pre class="ascii">${esc(m.text)}</pre></div>`;
+    if (m.role === "user") {
+      if (!m.content) return m.command && !["start", "after final"].includes(m.command) ? `<div class="msg user cmd">→ ${esc(m.command === "focus" ? "switched topic" : m.command)}</div>` : "";
+      return `<div class="msg user">${esc(m.content)}${m.command ? ` <span class="cmd">(${esc(m.command)})</span>` : ""}</div>`;
+    }
+    return `<div class="msg assistant" data-i="${m.i}">${msgBody(m)}</div>`;
+  }).join("") + (C.next_chapter && !busy ? `<div style="align-self:center"><button class="primary" id="nextPart">Continue to the next part: ${esc(PART(C.next_chapter))} →</button></div>` : "") + (busy ? `<div class="msg assistant typing"><span class="spinner"></span>Tutor is thinking…</div>` : "");
+  hydrate($("#msgs"));
+  $("#nextPart")?.addEventListener("click", () => openPart(C.next_chapter));
+  $("#chat").scrollTop = 1e9;
+  $("#msgs").querySelectorAll("img").forEach(i => i.addEventListener("load", stick, {once: true}));
+}
+// keep the newest message in view while late images/diagrams grow the chat, unless the user scrolled up
+let pinned = true;
+$("#chat").addEventListener("scroll", () => { const c = $("#chat"); pinned = c.scrollHeight - c.scrollTop - c.clientHeight < 80; });
+function stick() { if (pinned) $("#chat").scrollTop = 1e9; }
+
+function asciiMap() {
+  const ss = C.map.subskills.filter(s => s.chapter === C.chapter), w = Math.min(34, Math.max(...ss.map(s => s.name.length)) + 2);
+  const bar = (n, of) => "█".repeat(n) + "░".repeat(of - n);
+  const lines = [`Topic: ${C.title}${C.chapters.length > 1 ? " / " + PART(C.chapter) : ""}`, `overall: ${bar(Math.round(C.overall / 10), 10)} ${C.overall}%   phase: ${PHASE[C.phase]}   target: ${C.target}/5`, "-".repeat(w + 30)];
+  for (const s of ss) {
+    const lv = C.levels[s.id], nm = s.name.length > w - 2 ? s.name.slice(0, w - 3) + "…" : s.name;
+    lines.push(`${nm.padEnd(w)}[${bar(lv * 2, 10)}]  ${lv}/5${lv >= 4 ? "  * independent" : ""}${s.id === C.focus ? "  <- current focus" : ""}`);
+  }
+  lines.push("-".repeat(w + 30));
+  return lines.join("\n");
+}
+$("#progressBtn").onclick = () => { localCards.push({role: "card", text: asciiMap(), ts: Date.now() / 1000}); showTab("chat"); renderChat(); $("#chat").scrollTop = 1e9; };
+
+// ---------- sending
+function setBusy(b, msg = "") {
+  busy = b; $("#status").innerHTML = msg;
+  document.querySelectorAll("#composer button:not(#progressBtn), #input").forEach(x => x.disabled = b);
+}
+async function send(text, command = null, focus = null) {
+  if (busy) return;
+  text = (text || "").trim();
+  if (!text && !command) return;
+  const optimistic = {role: "user", content: text, command, ts: Date.now() / 1000};
+  if (command !== "start") C.chat.push(optimistic);
+  $("#input").value = ""; autosize();
+  setBusy(true); renderChat(); if (!$("#stage").hidden) renderStage();
+  try {
+    C = await post(`/api/courses/${C.id}/turn`, {text, command, focus});
+    fresh = true; setBusy(false); render();
+    const ev = C.chat.at(-1).events || [];
+    if (ev.some(e => e.phase === "complete" || e.why === "missed in final assessment")) return send("", "after final");
+  } catch (e) {
+    C.chat = C.chat.filter(m => m !== optimistic);
+    if (text) $("#input").value = text;
+    setBusy(false, `<span class="err">${esc(e.message)}</span>`); renderChat(); autosize(); if (!$("#stage").hidden) renderStage();
+  }
+  if (!busy) $("#input").focus();
+}
+const input = $("#input");
+function autosize() {
+  input.style.height = "auto";
+  const h = input.scrollHeight + input.offsetHeight - input.clientHeight;  // + borders, or it always overflows by 2px
+  input.style.height = Math.min(200, h) + "px"; input.style.overflowY = h > 200 ? "auto" : "hidden";
+}
+input.oninput = autosize;
+input.onkeydown = e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); if (!e.isComposing && e.keyCode !== 229) send(input.value); } };
+$("#send").onclick = () => send(input.value);
+document.querySelectorAll("[data-cmd]").forEach(b => b.onclick = () => send(input.value, b.dataset.cmd));
+
+// ---------- voice (recorded in the browser, transcribed locally by whisper.cpp)
+let rec = null;
+$("#mic").onclick = async () => {
+  if (rec) { rec.stop(); return; }
+  let stream;
+  try { stream = await navigator.mediaDevices.getUserMedia({audio: true}); }
+  catch { $("#status").innerHTML = `<span class="err">Microphone access was denied.</span>`; return; }
+  const chunks = []; rec = new MediaRecorder(stream);
+  rec.ondataavailable = e => chunks.push(e.data);
+  rec.onstop = async () => {
+    stream.getTracks().forEach(t => t.stop()); rec = null; $("#mic").classList.remove("rec");
+    setBusy(true, `<span class="spinner"></span>Transcribing locally…`);
+    const fd = new FormData(); fd.append("audio", new Blob(chunks, {type: chunks[0]?.type || "audio/webm"}), "voice.webm");
+    try {
+      const {text} = await api("/api/transcribe", {method: "POST", body: fd});
+      setBusy(false, text ? "Transcribed — edit if needed, then press Enter." : "I didn't catch anything — try again.");
+      if (text) { input.value = (input.value ? input.value + " " : "") + text; autosize(); input.focus(); }
+    } catch (e) { setBusy(false, `<span class="err">${esc(e.message)}</span>`); }
+  };
+  tts.stop(); rec.start(); $("#mic").classList.add("rec"); $("#status").textContent = "Recording… click the mic again to stop.";
+};
+
+// ---------- lessons
+function showTab(t) {
+  tts.stop();
+  for (const [b, v] of [["#tabStage", "stage"], ["#tabChat", "chat"], ["#tabLesson", "lesson"], ["#tabMap", "map"]]) { $(b).classList.toggle("on", t === v); $(b).setAttribute("aria-selected", t === v); }
+  $("#stage").hidden = t !== "stage"; $("#chat").hidden = t !== "chat"; $("#lesson").hidden = t !== "lesson"; $("#mapview").hidden = t !== "map";
+  $("#composer").hidden = !(t === "chat" || (t === "stage" && C && C.stage !== "learn"));
+}
+$("#tabStage").onclick = () => { showTab("stage"); renderStage(); };
+$("#tabMap").onclick = () => { showTab("map"); renderMap(); };
+function renderMap() {
+  const el = $("#mapview"), ss = C.map.subskills.filter(s => s.chapter === C.chapter);
+  el.innerHTML = `<div class="lesson"><div class="lhead"><h2 style="margin:0;flex:1">Map of ${esc(PART(C.chapter))}</h2></div>
+    <div class="muted small">Topics of this part and their prerequisites; the ring shows your level. Click a topic to work on it.</div><div id="topicmap" style="margin-top:12px"></div></div>`;
+  if (window.Scenes?.topicMap) Scenes.topicMap($("#topicmap"), ss, C.levels, C.focus, sid => learnTopic(sid));
+  else $("#topicmap").textContent = "(map renderer not loaded)";
+}
+$("#tabChat").onclick = () => { showTab("chat"); $("#chat").scrollTop = 1e9; };
+$("#tabLesson").onclick = () => openLesson(C.focus);
+async function openLesson(sid, refresh = false) {
+  showTab("lesson");
+  const s = C.map.subskills.find(x => x.id === sid), el = $("#lesson");
+  const head = `<div class="lhead"><span class="badge">${C.levels[sid]}/5</span><h2 style="margin:0;flex:1">${esc(s.name)}</h2>
+    ${sayBtn(".lbody")}<button id="quiz" class="primary">Quiz me on this</button><button id="regen">Regenerate</button></div>
+    <div class="muted small">${esc(s.description)}${s.pages.length ? ` · PDF pages ${s.pages[0]}–${s.pages.at(-1)}` : ""}</div>
+    <div class="small muted" style="margin:6px 0 0">Other topics: <select id="lessonPick">${C.map.subskills.filter(x => x.chapter === s.chapter).map(x => `<option value="${x.id}" ${x.id === sid ? "selected" : ""}>${esc(x.name)}</option>`).join("")}</select></div>`;
+  el.innerHTML = `<div class="lesson" data-sid="${sid}">${head}<p><span class="spinner"></span>Writing an explanation…</p></div>`;
+  wireLesson(sid);
+  try {
+    const l = await api(`/api/courses/${C.id}/lesson/${sid}${refresh ? "?refresh=1" : ""}`);
+    if ($("#lesson").hidden || $("#lessonPick")?.value !== sid) return;
+    C.cost = l.cost; $("#cost").textContent = costLabel(C.cost);
+    el.innerHTML = `<div class="lesson" data-sid="${sid}" data-raw="${esc(l.markdown)}">${head}<hr style="border:none;border-top:1px solid var(--line);margin:14px 0"><div class="lbody">${md(l.markdown)}</div>${sceneBox(l.visual, "lesson:" + sid)}${diagram(l.diagram_mermaid)}${l.figure_pages.length ? `<h3>From the document</h3>${figs(l.figure_pages)}` : ""}</div>`;
+    wireLesson(sid); hydrate(el);
+  } catch (e) { el.querySelector("p").innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+}
+function wireLesson(sid) {
+  $("#quiz").onclick = async () => { await learnTopic(sid); if (C.stage === "learn") send("", "check"); };
+  $("#regen").onclick = () => openLesson(sid, true);
+  $("#lessonPick").onchange = e => openLesson(e.target.value);
+}
+
+// ---------- read aloud: Kokoro running locally (/api/tts); the browser's own speech only if that fails
+const SPK = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H2v6h4l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14"/></svg>`;
+const sayBtn = (sel, label = "Listen") => `<button type="button" class="say" data-say="${sel}" aria-label="${label}: read aloud">${SPK}<span>${label}</span></button>`;
+const tts = {
+  btn: null, key: null,
+  get auto() { return localStorage.tts_auto === "1"; },
+  get rate() { return +(localStorage.tts_rate || 1); },
+  text(el) {  // what a person would say: formulas as their symbols, no buttons, diagrams or captions
+    const c = el.cloneNode(true);
+    c.querySelectorAll(".katex").forEach(k => { const m = k.querySelector("math"); m?.querySelector("annotation")?.remove(); k.replaceWith(" " + (m?.textContent || "") + " "); });
+    c.querySelectorAll("button,.scene,.diagram,.figs,figure,.chips,.gnote,.kicker,script,style").forEach(x => x.remove());
+    c.querySelectorAll("li,p,h1,h2,h3,h4,br,div").forEach(x => x.append(". "));
+    return c.textContent.replace(/\s+/g, " ").replace(/(\.\s*){2,}/g, ". ").replace(/([:;!?])\s*\./g, "$1").trim();
+  },
+  lang(t) {  // Italian or English, from common words
+    const it = (t.match(/\b(il|che|di|per|non|una|della|sono|questo|anche)\b/gi) || []).length;
+    const en = (t.match(/\b(the|and|of|is|that|this|are|with|for|not)\b/gi) || []).length;
+    return it > en ? "it" : "en";
+  },
+  voice(lang) { return localStorage["kvoice_" + lang] || (lang === "it" ? "if_sara" : "af_heart"); },
+  audio: new Audio(), run: 0,
+  stop() {
+    this.run++; this.audio.pause(); this.audio.removeAttribute("src"); speechSynthesis.cancel();
+    this.btn?.classList.remove("on"); if (this.btn?.querySelector("span")) this.btn.querySelector("span").textContent = this.btn.dataset.label || "Listen"; this.btn = null;
+  },
+  async say(text, btn = null, voice = null) {
+    this.stop(); if (!text) return;
+    const run = this.run, lang = this.lang(text), v = voice || this.voice(lang);
+    if (btn) { this.btn = btn; btn.dataset.label ||= btn.querySelector("span")?.textContent || ""; btn.classList.add("on"); if (btn.querySelector("span")) btn.querySelector("span").textContent = "Stop"; }
+    // ponytail: sentences grouped to ~300 chars; the next chunk is generated while this one plays
+    const parts = (text.match(/[^.!?]+[.!?]*\s*/g) || [text]).reduce((a, t) => (a.length && (a.at(-1) + t).length < 300 ? a[a.length - 1] += t : a.push(t), a), []);
+    const get = t => fetch("/api/tts", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({text: t, voice: v, speed: this.rate})})
+      .then(r => r.ok ? r.blob() : Promise.reject());
+    try {
+      let next = get(parts[0]);
+      for (let i = 0; i < parts.length; i++) {
+        const blob = await next; if (run !== this.run) return;
+        if (i + 1 < parts.length) next = get(parts[i + 1]);
+        const url = URL.createObjectURL(blob); this.audio.src = url;
+        await new Promise((ok, bad) => { this.audio.onended = ok; this.audio.onerror = bad; this.audio.play().catch(bad); });
+        URL.revokeObjectURL(url); if (run !== this.run) return;
+      }
+      if (run === this.run) this.stop();
+    } catch { if (run === this.run) this.webSpeech(parts, lang, btn); }
+  },
+  webSpeech(parts, lang, btn) {  // fallback: system voice
+    const v = speechSynthesis.getVoices().find(x => x.lang.toLowerCase().startsWith(lang));
+    parts.forEach((t, i) => {
+      const u = new SpeechSynthesisUtterance(t.trim()); u.lang = v?.lang || lang; if (v) u.voice = v; u.rate = this.rate;
+      if (i === parts.length - 1) u.onend = () => { if (this.btn === btn) this.stop(); };
+      speechSynthesis.speak(u);
+    });
+  },
+  auto_(key, el, btn) { if (this.auto && key !== this.key && el) { this.key = key; this.say(this.text(el), btn); } },
+};
+document.addEventListener("click", e => {
+  const b = e.target.closest(".say"); if (!b) return;
+  if (tts.btn === b) return tts.stop();
+  if (b.dataset.try) return tts.say(SAMPLE[b.dataset.lang], b, b.dataset.try);
+  const el = (b.closest(".screen,.lesson,#askpop") || b.closest("#stage")?.querySelector(".screen"))?.querySelector(b.dataset.say);
+  tts.key = null; tts.say(el ? tts.text(el) : "", b);
+});
+addEventListener("pagehide", () => tts.stop());
+
+// ---------- stage: one screen at a time (assess -> slides -> test -> final), driven by C.stage from the server
+const STEPS = [["assess", "Check your level"], ["learn", "Learn"], ["test", "Test"], ["final", "Final test"]];
+let deck = null, slideIdx = 0, deckFor = "", fresh = false;  // fresh: the last tutor message answers this session's last turn
+async function learnTopic(sid) {
+  if (busy) return;
+  try { C = await post(`/api/courses/${C.id}/focus`, {sid}); fresh = false; showTab("stage"); render(); }
+  catch (e) { $("#status").innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+}
+function stepper() {
+  const st = C.stage, order = STEPS.map(x => x[0]), cur = order.indexOf(st === "done" ? "final" : st);
+  const extra = st === "review" ? `<i></i><span class="on">Review</span>` : st === "done" ? `<i></i><span class="on">Passed</span>` : "";
+  return `<div class="steps">${STEPS.map(([k, n], j) => `${j ? "<i></i>" : ""}<span class="${k === st ? "on" : j < cur || st === "done" ? "done" : ""}" ${k === st ? 'aria-current="step"' : ""}>${n}</span>`).join("")}${extra}</div>`;
+}
+function lastTutor() { for (let i = C.chat.length - 1; i >= 0; i--) if (C.chat[i].role === "assistant") return {...C.chat[i], i}; return null; }
+async function renderStage() {
+  const el = $("#stage"); if (!C) return;
+  $("#composer").hidden = $("#stage").hidden || (C.stage === "learn" && !busy);
+  const f = C.focus && C.map.subskills.find(s => s.id === C.focus);
+  const topic = f && C.stage !== "assess" ? `<div class="topicline">${esc(PART(C.chapter))} · <b>${esc(f.name)}</b> · level ${C.levels[f.id]}/5 (target ${C.target})</div>` : "";
+  if (C.stage === "learn" && !busy) return renderDeck(el, f, topic);
+  const m = lastTutor();
+  let inner;
+  if (busy) {
+    const mine = C.chat.at(-1)?.role === "user" && C.chat.at(-1).content ? `<div class="msg user" style="align-self:center;margin-bottom:16px">${esc(C.chat.at(-1).content)}</div>` : "";
+    inner = `<div class="screen card center">${mine}<div class="typing"><span class="spinner"></span>${C.stage === "learn" ? "Preparing your test…" : "Tutor is thinking…"}</div></div>`;
+  } else if (!m) {
+    inner = `<div class="screen card center"><div class="muted">${C.chapter ? "Getting started…" : "Mapping the document…"}</div></div>`;
+  } else {
+    const after = !C.pending && C.stage === "test" ? `<div style="margin-top:16px"><button class="primary" id="nextQ">Next question →</button></div>`
+      : C.next_chapter ? `<div style="margin-top:16px"><button class="primary" id="nextPart2">Continue to the next part: ${esc(PART(C.next_chapter))} →</button></div>` : "";
+    inner = `<div class="screen card">${sayBtn(".msg")}<div class="msg assistant" data-i="${m.i}" style="max-width:none;border:none;padding:0">${msgBody(m)}</div>${after}</div>`;
+  }
+  el.innerHTML = stepper() + topic + inner;
+  hydrate(el);
+  if (tts.btn && !document.contains(tts.btn)) tts.stop();  // its screen was replaced
+  if (m && !busy) tts.auto_(`${C.id}:msg:${m.i}`, el.querySelector(".screen .msg"), el.querySelector(".screen > .say"));
+  $("#nextQ")?.addEventListener("click", () => send("", "next"));
+  $("#nextPart2")?.addEventListener("click", () => openPart(C.next_chapter));
+}
+async function renderDeck(el, f, topic) {
+  const want = `${C.id}:${C.focus}:${C.deck}:${C.chat.length}`;
+  if (deckFor !== want) {
+    el.innerHTML = stepper() + topic + `<div class="screen card center"><div class="typing"><span class="spinner"></span>${C.deck === "remedial" ? "Preparing a re-explanation from your answers…" : "Preparing the slides…"}</div></div>`;
+    try {
+      const d = await api(`/api/courses/${C.id}/deck/${C.focus}`);
+      if (`${C.id}:${C.focus}:${C.deck}:${C.chat.length}` !== want) return;
+      C.cost = d.cost; $("#cost").textContent = costLabel(C.cost);
+      // the tutor's feedback on the last answer opens the deck, so nothing is lost when slides take over
+      const m = lastTutor(), fb = m && (m.grades?.length || m.events?.length) && (fresh) ? [{feedback: m}] : [];
+      deck = {...d, slides: fb.concat(d.slides)}; deckFor = want; slideIdx = 0;
+    } catch (e) { el.innerHTML = stepper() + topic + `<div class="screen card center"><span class="err">${esc(e.message)}</span></div>`; return; }
+  }
+  const n = deck.slides.length, x = deck.slides[slideIdx], lastOne = slideIdx === n - 1;
+  const off = deck.slides[0].feedback ? 1 : 0, j = slideIdx - off;
+  let body;
+  if (x.feedback) body = `<div class="slide"><div class="kicker">Where you stand</div><div class="body" style="font-size:1em">${msgBody(x.feedback, true)}</div></div>`;
+  else body = `<div class="slide ${x.visual || x.figure_page ? "withvis" : ""}" data-raw="${esc(x.title + "\n" + x.body)}"><div class="txt"><div class="kicker">${deck.kind === "remedial" ? "Let's go over it again" : "Learn"} · ${j + 1} of ${n - off}</div>
+    <h2>${esc(x.title)}</h2><div class="body">${md(x.body)}</div></div>
+    <div class="vis">${x.visual ? sceneBox(x.visual, `slide:${deck.key}|${j}`) : x.figure_page ? `<figure data-page="${x.figure_page}" style="margin:0;height:100%"><img src="/api/courses/${C.id}/page/${x.figure_page}.png" alt="Page ${x.figure_page} of the PDF"></figure>` : ""}</div></div>`;
+  el.innerHTML = stepper() + topic + `<div class="screen">${body}</div>
+    <div class="slidenav"><button id="prevS" ${slideIdx ? "" : "disabled"}>← Back</button>${sayBtn(".slide .txt, .slide")}
+      <div class="dots">${deck.slides.map((_, k) => `<button type="button" class="${k === slideIdx ? "on" : ""}" data-k="${k}" aria-label="Slide ${k + 1}" ${k === slideIdx ? 'aria-current="step"' : ""}></button>`).join("")}</div>
+      ${lastOne ? "" : `<button class="linkbtn" id="skipS">Skip to the test</button>`}
+      <button class="primary" id="nextS">${lastOne ? "Test me →" : "Next →"}</button></div>`;
+  hydrate(el); fitSlide();
+  if (tts.btn && !document.contains(tts.btn)) tts.stop();
+  tts.auto_(`${deckFor}|${slideIdx}`, el.querySelector(".screen .slide .txt") || el.querySelector(".screen .slide"), el.querySelector(".slidenav .say"));
+  $("#prevS").onclick = () => { slideIdx--; renderStage(); };
+  $("#nextS").onclick = () => lastOne ? startTest() : (slideIdx++, renderStage());
+  $("#skipS")?.addEventListener("click", startTest);
+  el.querySelectorAll(".dots button").forEach(d => d.onclick = () => { slideIdx = +d.dataset.k; renderStage(); });
+}
+function startTest() { send("", "check"); }
+function fitSlide() {  // one screen, no scrolling: shrink the type until the slide fits
+  const sl = document.querySelector("#stage .slide"); if (!sl) return;
+  const box = sl.querySelector(".txt") || sl; sl.scrollTop = 0;
+  let fs = 17; box.style.fontSize = fs + "px";
+  while (box.scrollHeight > sl.clientHeight + 1 && fs > 12) box.style.fontSize = --fs + "px";
+}
+addEventListener("resize", fitSlide);
+document.addEventListener("keydown", e => {
+  if ($("#stage").hidden || C?.stage !== "learn" || busy || e.target.closest("textarea,input,select,.scene") || !deck) return;  // a focused diagram uses the arrows itself
+  if (e.key === "ArrowRight") $("#nextS")?.click(); else if (e.key === "ArrowLeft" && slideIdx) $("#prevS")?.click();
+});
+
+// ---------- highlight any explanation text and ask about it
+let askCtx = null;
+document.addEventListener("mouseup", e => {
+  if (e.target.closest("#askpop,#askbtn")) return;
+  setTimeout(() => {
+    const sel = getSelection(), q = sel.toString().trim();
+    const host = q.length > 2 && sel.rangeCount && sel.anchorNode?.parentElement?.closest(".slide, .lesson, .msg.assistant");
+    if (!host || !C) { $("#askbtn").style.display = "none"; return; }
+    const r = sel.getRangeAt(0).getBoundingClientRect();
+    const sid = host.closest(".lesson")?.dataset.sid || C.focus;
+    const raw = host.dataset.raw || (host.dataset.i ? C.chat[+host.dataset.i]?.content : "") || host.innerText;
+    askCtx = {sid, quote: q.slice(0, 1500), context: raw.slice(0, 3000), x: r.left, y: r.bottom};
+    Object.assign($("#askbtn").style, {display: "block", left: Math.min(innerWidth - 140, r.left) + "px", top: Math.min(innerHeight - 40, r.bottom + 6) + "px"});
+  }, 0);
+});
+$("#askbtn").onclick = () => {
+  $("#askbtn").style.display = "none"; const a = askCtx, p = $("#askpop");
+  p.innerHTML = `<blockquote>${esc(a.quote)}</blockquote><textarea id="askq" aria-label="Your question about the highlighted text" placeholder="What's unclear? (Enter to ask; empty = explain this)"></textarea>
+    <div style="display:flex;gap:8px;margin-top:8px"><button class="primary" id="askgo">Ask</button><button id="askx">Close</button></div><div id="askans" style="margin-top:10px"></div>`;
+  const place = () => Object.assign(p.style, {left: Math.max(8, Math.min(innerWidth - 440, a.x)) + "px", top: Math.max(8, Math.min(a.y + 8, innerHeight - p.offsetHeight - 8)) + "px"});
+  p.style.display = "block"; place();
+  const go = async () => {
+    $("#askans").innerHTML = `<span class="spinner"></span><span class="muted small">Thinking…</span>`; $("#askgo").disabled = true;
+    try {
+      const r = await post(`/api/courses/${C.id}/ask`, {sid: a.sid, quote: a.quote, context: a.context, question: $("#askq").value.trim()});
+      $("#askans").innerHTML = `<div class="ans">${md(r.answer)}</div><div style="margin-top:8px">${sayBtn(".ans")}</div>`; place(); C.cost = r.cost; $("#cost").textContent = costLabel(C.cost);
+    } catch (e) { $("#askans").innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+    $("#askgo").disabled = false;
+  };
+  $("#askgo").onclick = go; $("#askx").onclick = () => p.style.display = "none";
+  $("#askq").onkeydown = e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); if (!e.isComposing && e.keyCode !== 229) go(); } };
+  $("#askq").focus();
+};
+document.addEventListener("keydown", e => { if (e.key === "Escape") { $("#askpop").style.display = "none"; $("#askbtn").style.display = "none"; if (tts.btn?.closest("#askpop")) tts.stop(); } });
+
+// ---------- lightbox for PDF pages
+document.addEventListener("click", e => {
+  const f = e.target.closest("figure[data-page]");
+  if (f) { $("#lightbox img").src = `/api/courses/${C.id}/page/${f.dataset.page}.png`; $("#lightbox").style.display = "flex"; }
+});
+$("#lightbox").onclick = () => $("#lightbox").style.display = "none";
+document.addEventListener("keydown", e => { if (e.key === "Escape") $("#lightbox").style.display = "none"; });
+
+// ---------- settings: who runs the tutor
+const PROVIDERS = [
+  ["claude_api", "Anthropic API key", "Pay per use from your Anthropic Console account. The monthly budget on the home page applies.", null],
+  ["claude_plan", "Claude plan (Pro / Max)", "Uses your Claude subscription through Claude Code. No per-use bill; counts towards your plan's limits.", "npm install -g @anthropic-ai/claude-code"],
+  ["chatgpt_plan", "ChatGPT plan (Plus / Pro)", "Uses your ChatGPT subscription through the Codex CLI. No per-use bill; counts towards your plan's limits.", "npm install -g @openai/codex"],
+];
+let settingsPoll = null;
+async function showSettings(data) {
+  C = null; if (location.hash !== "#settings") history.pushState(null, "", "#settings");
+  $("#home").hidden = true; $("#course").hidden = true; $("#settings").hidden = false;
+  $("#crumb").textContent = "Settings"; $("#cost").textContent = "";
+  if (!data) $("#settings").innerHTML = `<h2 style="margin:0">Who runs the tutor</h2><div class="muted small" style="margin-top:8px"><span class="spinner"></span> Checking your connections…</div>`;
+  const k = data || await api("/api/settings");
+  const pick = (role, cur) => k.codex_models.length
+    ? `<select data-role="${role}" aria-label="${role === "strong" ? "Model for tutoring and maps" : "Model for slides and quick answers"}">${[...new Set([cur, ...k.codex_models.map(m => m.id)])].map(id => {
+        const m = k.codex_models.find(x => x.id === id);
+        return `<option value="${esc(id)}" ${id === cur ? "selected" : ""}>${esc(id)}${m ? " — " + esc(m.about) : ""}</option>`; }).join("")}</select>`
+    : `<input data-role="${role}" value="${esc(cur)}">`;
+  $("#settings").innerHTML = `<h2 style="margin:0">Who runs the tutor</h2>
+    <div class="muted small" style="margin-top:4px">Pick one. Your courses, progress and reviews stay the same whichever you use.</div>
+    ${PROVIDERS.map(([id, name, about, install]) => { const c = k.connections[id]; return `
+    <label class="prov ${k.backend === id ? "on" : ""}">
+      <input type="radio" name="prov" value="${id}" ${k.backend === id ? "checked" : ""} ${c.ready || k.backend === id ? "" : "disabled"}>
+      <div class="body">
+        <b>${name}</b><div class="small muted">${about}</div>
+        <div class="small"><span class="dot ${c.ready ? "ok" : ""}"></span>${esc(c.detail)}</div>
+        ${id === "claude_api" ? `<div class="row"><input type="password" id="apikey" aria-label="Anthropic API key" placeholder="${c.ready ? "Replace the saved key (sk-ant-…)" : "Paste your key (sk-ant-…)"}" autocomplete="off">
+          <button type="button" id="saveKey">Save key</button>${c.ready ? `<button type="button" id="dropKey">Remove</button>` : ""}</div>
+          <div class="small muted">Uses Sonnet for tutoring and Haiku for slides. Stored only in key.txt on this computer.</div>` : ""}
+        ${id !== "claude_api" && c.installed === false ? `<div class="small">Install it first, in Terminal: <code>${install}</code></div>` : ""}
+        ${id !== "claude_api" && c.installed !== false && !c.ready ? `<div class="row"><button type="button" class="primary" data-connect="${id}">Connect</button>
+          <span class="small muted">Opens the sign-in page in your browser.</span></div>` : ""}
+        ${id === "claude_plan" ? `<div class="small muted">Sonnet tutors, Haiku makes slides, as with the API key.</div>` : ""}
+        ${id === "chatgpt_plan" ? `<div class="row small"><span>Tutoring and maps</span>${pick("strong", k.openai_models.strong)}</div>
+          <div class="row small"><span>Slides and quick answers</span>${pick("fast", k.openai_models.fast)}</div>` : ""}
+      </div></label>`; }).join("")}
+    <h2 style="margin:28px 0 0">Listening</h2>
+    <div class="muted small" style="margin-top:4px">Explanations are read aloud by Kokoro, a voice model running on this Mac. Nothing is sent anywhere, and it's free.</div>
+    <div class="prov" style="grid-template-columns:1fr"><div class="body" id="ttsbox"></div></div>
+    <div id="setmsg" class="small" style="margin-top:10px"></div>
+    <div style="margin-top:16px"><button type="button" id="setDone">Done</button></div>`;
+  const msg = (t, bad) => { $("#setmsg").innerHTML = t ? `<span style="color:var(${bad ? "--bad" : "--good"})">${esc(t)}</span>` : ""; };
+  const save = async body => { try { const r = await post("/api/settings", body); BACKEND = r.backend; showSettings(r); return r; } catch (e) { msg(e.message, true); } };
+  $("#setDone").onclick = showHome; renderTTS();
+  $("#settings").querySelectorAll("input[name=prov]").forEach(r => r.onchange = () => save({backend: r.value}));
+  $("#settings").querySelectorAll("[data-role]").forEach(el => el.onchange = () =>
+    save({openai_models: Object.fromEntries([...$("#settings").querySelectorAll("[data-role]")].map(x => [x.dataset.role, x.value.trim()]))}));
+  if ($("#saveKey")) $("#saveKey").onclick = () => save({api_key: $("#apikey").value});
+  if ($("#dropKey")) $("#dropKey").onclick = () => confirm("Remove the saved API key?") && save({api_key: ""});
+  $("#settings").querySelectorAll("[data-connect]").forEach(b => b.onclick = async e => {
+    e.preventDefault();
+    try { await post("/api/settings/connect/" + b.dataset.connect, {}); } catch (err) { return msg(err.message, true); }
+    msg("Finish signing in in the browser tab that just opened. This page updates when you're connected.");
+    clearInterval(settingsPoll); const want = b.dataset.connect, t0 = Date.now();
+    settingsPoll = setInterval(async () => {
+      if ($("#settings").hidden || Date.now() - t0 > 600000) return clearInterval(settingsPoll);
+      const r = await api("/api/settings");
+      if (r.connections[want].ready) { clearInterval(settingsPoll); await showSettings(r); msg("Connected."); }
+    }, 3000);
+  });
+}
+const VOICES = {
+  en: [["af_heart", "Heart", "American, warm"], ["af_bella", "Bella", "American, bright"], ["af_nicole", "Nicole", "American, soft and close"],
+       ["af_aoede", "Aoede", "American, calm"], ["af_kore", "Kore", "American, clear"], ["af_sarah", "Sarah", "American, even"],
+       ["am_michael", "Michael", "American, steady"], ["am_fenrir", "Fenrir", "American, deep"], ["am_puck", "Puck", "American, lively"],
+       ["bf_emma", "Emma", "British, warm"], ["bf_isabella", "Isabella", "British, clear"], ["bm_george", "George", "British, low"], ["bm_fable", "Fable", "British, storyteller"]],
+  it: [["if_sara", "Sara", "female"], ["im_nicola", "Nicola", "male"]],
+};
+const SAMPLE = {
+  en: "Hi! This is the voice that will read your explanations. A derivative tells you how fast something is changing at one exact instant.",
+  it: "Ciao! Questa è la voce che leggerà le tue spiegazioni. La derivata ti dice quanto velocemente qualcosa cambia in un preciso istante.",
+};
+function renderTTS() {
+  const box = $("#ttsbox"); if (!box) return;
+  const list = lang => `<div class="voices" role="radiogroup" aria-label="${lang === "it" ? "Italian" : "English"} voice">` + VOICES[lang].map(([id, name, note]) =>
+    `<div class="vrow"><label><input type="radio" name="kv_${lang}" value="${id}" ${tts.voice(lang) === id ? "checked" : ""}> <b>${name}</b> <span class="muted">${note}</span></label>
+     <button type="button" class="say" data-try="${id}" data-lang="${lang}" aria-label="Play a sample of ${name}">${SPK}<span>Try</span></button></div>`).join("") + "</div>";
+  box.innerHTML = `<label class="row small"><input type="checkbox" id="ttsAuto" ${tts.auto ? "checked" : ""}> Read each slide and tutor message aloud automatically</label>
+    <div class="small" style="margin-top:12px"><b>English voice</b></div>${list("en")}
+    <div class="small" style="margin-top:12px"><b>Italian voice</b></div>${list("it")}
+    <div class="row small" style="margin-top:12px"><span>Speed</span><input type="range" id="ttsRate" min="0.7" max="1.6" step="0.1" value="${tts.rate}" aria-label="Speaking speed"><b id="ttsRateV">${tts.rate.toFixed(1)}×</b></div>
+    <div class="small muted">Every slide, tutor message, Explanation page and "ask about this" answer also has a <b>Listen</b> button. The language is picked from the text.</div>`;
+  $("#ttsAuto").onchange = e => { localStorage.tts_auto = e.target.checked ? "1" : "0"; };
+  box.querySelectorAll("input[type=radio]").forEach(r => r.onchange = () => { localStorage["kvoice_" + r.name.slice(3)] = r.value; });
+  $("#ttsRate").oninput = e => { localStorage.tts_rate = e.target.value; $("#ttsRateV").textContent = (+e.target.value).toFixed(1) + "×"; };
+}
+$("#settingsBtn").onclick = () => showSettings();
+
+const route = () => {
+  const id = location.hash.slice(1);
+  if (id === "settings") return showSettings();
+  if (id && id !== C?.id) openCourse(id).catch(showHome); else if (!id && (C || !$("#settings").hidden)) showHome();
+};
+api("/api/costs").then(k => { BACKEND = k.backend; if (C) $("#cost").textContent = costLabel(C.cost); }).catch(() => {});
+location.hash.length > 1 ? route() : showHome();
+addEventListener("hashchange", route);   // back button / pasted links
+</script>
+</body>
+</html>

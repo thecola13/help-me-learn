@@ -1,0 +1,9 @@
+# secrets and personal data
+key.txt
+data/
+# downloaded models and environments (run.sh recreates them)
+models/
+.venv/
+__pycache__/
+.playwright-mcp/
+.DS_Store
