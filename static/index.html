@@ -112,6 +112,10 @@ pre.ascii{font:13px/1.35 ui-monospace,Menlo,monospace;background:var(--bg);paddi
 .composer .inner{max-width:820px;margin:0 auto}
 .cmds{display:flex;gap:6px;margin-bottom:8px;flex-wrap:wrap}
 .cmds button{font-size:13px;padding:4px 10px}
+.conf{display:inline-flex;align-items:center;gap:4px;margin-left:auto;font-size:13px}.conf label{display:inline-flex;align-items:center;gap:3px;padding:3px 8px;border:1px solid var(--line);border-radius:999px;cursor:pointer}
+.conf input{margin:0}.conf label:has(input:checked){border-color:var(--accent);background:var(--accent-soft);color:var(--accent)}
+.pred{font-size:.9em;color:var(--ink2);border-left:3px solid var(--accent);padding:2px 10px;margin:0 0 10px}
+.slide textarea.predin{width:100%;min-height:96px;margin-top:14px;font:inherit;font-size:16px}
 .row{display:flex;gap:8px;align-items:flex-end}
 textarea{flex:1;resize:none;min-height:46px;max-height:200px;font:inherit;padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--ink)}
 #mic{width:46px;height:46px;border-radius:50%;padding:0;display:grid;place-items:center;color:var(--ink2);flex:none}
@@ -254,12 +258,15 @@ textarea{overflow-y:hidden}
         <div class="cmds">
           <button data-cmd="harder" title="Ask harder questions">Harder</button>
           <button data-cmd="easier" title="Ask easier questions">Easier</button>
+          <button data-cmd="hint" title="A small nudge toward the answer, not the answer itself">Hint</button>
           <button data-cmd="just tell me" title="Get the answer to the current question, then a new question on the same idea">Just tell me</button>
           <button id="progressBtn" title="Show the skill map">Show progress</button>
+          <span id="conf" class="conf" role="radiogroup" aria-label="How sure are you of this answer?"><span class="muted">How sure?</span>
+            <label><input type="radio" name="conf" value="guess">Guessing</label><label><input type="radio" name="conf" value="fairly">Fairly sure</label><label><input type="radio" name="conf" value="sure">Sure</label></span>
         </div>
         <div class="row">
           <button id="mic" title="Record your answer (local Whisper transcription)" aria-label="Record voice"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v4M8 21h8"/></svg></button>
-          <textarea id="input" rows="1" aria-label="Your answer" placeholder="Type your answer… (Enter to send, Shift+Enter for a new line)"></textarea>
+          <textarea id="input" rows="1" aria-label="Your answer" placeholder="Answer and think out loud; half-formed is fine (Enter to send)"></textarea>
           <button id="send" class="primary">Send</button>
         </div>
         <div id="status" class="small muted" style="margin-top:6px;min-height:18px" aria-live="polite"></div>
@@ -602,7 +609,9 @@ async function send(text, command = null, focus = null) {
   $("#input").value = ""; autosize();
   setBusy(true); renderChat(); if (!$("#stage").hidden) renderStage();
   try {
-    C = await post(`/api/courses/${C.id}/turn`, {text, command, focus});
+    const conf = $("#conf").hidden ? null : document.querySelector("input[name=conf]:checked")?.value || null;
+    C = await post(`/api/courses/${C.id}/turn`, {text, command, focus, confidence: command === "hint" ? null : conf});
+    if (command !== "hint") document.querySelectorAll("input[name=conf]").forEach(r => r.checked = false);
     fresh = true; setBusy(false); render();
     const ev = C.chat.at(-1).events || [];
     if (ev.some(e => e.phase === "complete" || e.why === "missed in final assessment")) return send("", "after final");
@@ -697,7 +706,7 @@ const tts = {
   text(el) {  // what a person would say: formulas as their symbols, no buttons, diagrams or captions
     const c = el.cloneNode(true);
     c.querySelectorAll(".katex").forEach(k => { const m = k.querySelector("math"); m?.querySelector("annotation")?.remove(); k.replaceWith(" " + (m?.textContent || "") + " "); });
-    c.querySelectorAll("button,.scene,.diagram,.figs,figure,.chips,.gnote,.kicker,script,style").forEach(x => x.remove());
+    c.querySelectorAll("button,textarea,.pred,.scene,.diagram,.figs,figure,.chips,.gnote,.kicker,script,style").forEach(x => x.remove());
     c.querySelectorAll("li,p,h1,h2,h3,h4,br,div").forEach(x => x.append(". "));
     return c.textContent.replace(/\s+/g, " ").replace(/(\.\s*){2,}/g, ". ").replace(/([:;!?])\s*\./g, "$1").trim();
   },
@@ -768,6 +777,8 @@ function lastTutor() { for (let i = C.chat.length - 1; i >= 0; i--) if (C.chat[i
 async function renderStage() {
   const el = $("#stage"); if (!C) return;
   $("#composer").hidden = $("#stage").hidden || (C.stage === "learn" && !busy);
+  $('[data-cmd="hint"]').hidden = !C.pending || ["assess", "final"].includes(C.stage);
+  $("#conf").hidden = !C.pending;
   const f = C.focus && C.map.subskills.find(s => s.id === C.focus);
   const topic = f && C.stage !== "assess" ? `<div class="topicline">${esc(PART(C.chapter))} · <b>${esc(f.name)}</b> · level ${C.levels[f.id]}/5 (target ${C.target})</div>` : "";
   if (C.stage === "learn" && !busy) return renderDeck(el, f, topic);
@@ -806,20 +817,31 @@ async function renderDeck(el, f, topic) {
   const n = deck.slides.length, x = deck.slides[slideIdx], lastOne = slideIdx === n - 1;
   const off = deck.slides[0].feedback ? 1 : 0, j = slideIdx - off;
   let body;
+  const asking = x.predict && !x.shown && x.prediction == null;  // predict first, then reveal the slide
   if (x.feedback) body = `<div class="slide"><div class="kicker">Where you stand</div><div class="body" style="font-size:1em">${msgBody(x.feedback, true)}</div></div>`;
+  else if (asking) body = `<div class="slide"><div class="txt"><div class="kicker">Predict first · ${j + 1} of ${n - off}</div>
+    <div class="body" style="font-size:1.15em">${md(x.predict)}</div>
+    <textarea class="predin" id="predIn" aria-label="Your prediction" placeholder="Your best guess and why. Being wrong is fine: trying first is what makes the next slide stick."></textarea></div></div>`;
   else body = `<div class="slide ${x.visual || x.figure_page ? "withvis" : ""}" data-raw="${esc(x.title + "\n" + x.body)}"><div class="txt"><div class="kicker">${deck.kind === "remedial" ? "Let's go over it again" : "Learn"} · ${j + 1} of ${n - off}</div>
-    <h2>${esc(x.title)}</h2><div class="body">${md(x.body)}</div></div>
+    <h2>${esc(x.title)}</h2>${x.predict && x.prediction ? `<div class="pred">You predicted: ${esc(x.prediction)}</div>` : ""}<div class="body">${md(x.body)}</div></div>
     <div class="vis">${x.visual ? sceneBox(x.visual, `slide:${deck.key}|${j}`) : x.figure_page ? `<figure data-page="${x.figure_page}" style="margin:0;height:100%"><img src="/api/courses/${C.id}/page/${x.figure_page}.png" alt="Page ${x.figure_page} of the PDF"></figure>` : ""}</div></div>`;
   el.innerHTML = stepper() + topic + `<div class="screen">${body}</div>
     <div class="slidenav"><button id="prevS" ${slideIdx ? "" : "disabled"}>← Back</button>${sayBtn(".slide .txt, .slide")}
       <div class="dots">${deck.slides.map((_, k) => `<button type="button" class="${k === slideIdx ? "on" : ""}" data-k="${k}" aria-label="Slide ${k + 1}" ${k === slideIdx ? 'aria-current="step"' : ""}></button>`).join("")}</div>
       ${lastOne ? "" : `<button class="linkbtn" id="skipS">Skip to the test</button>`}
-      <button class="primary" id="nextS">${lastOne ? "Test me →" : "Next →"}</button></div>`;
+      <button class="primary" id="nextS">${asking ? "Reveal →" : lastOne ? "Test me →" : "Next →"}</button></div>`;
   hydrate(el); fitSlide();
   if (tts.btn && !document.contains(tts.btn)) tts.stop();
   tts.auto_(`${deckFor}|${slideIdx}`, el.querySelector(".screen .slide .txt") || el.querySelector(".screen .slide"), el.querySelector(".slidenav .say"));
   $("#prevS").onclick = () => { slideIdx--; renderStage(); };
-  $("#nextS").onclick = () => lastOne ? startTest() : (slideIdx++, renderStage());
+  $("#nextS").onclick = () => {
+    if (asking) {
+      const t = $("#predIn").value.trim(); x.shown = true; x.prediction = t;
+      if (t) post(`/api/courses/${C.id}/predict`, {deck: deck.key, slide: j, text: t}).catch(() => {});
+      return renderStage();
+    }
+    lastOne ? startTest() : (slideIdx++, renderStage());
+  };
   $("#skipS")?.addEventListener("click", startTest);
   el.querySelectorAll(".dots button").forEach(d => d.onclick = () => { slideIdx = +d.dataset.k; renderStage(); });
 }

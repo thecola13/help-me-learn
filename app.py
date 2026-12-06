@@ -127,6 +127,7 @@ class TutorTurn(BaseModel):
 
 class Slide(BaseModel):
     title: str
+    predict: str
     body: str
     visual: str
     figure_page: int
@@ -505,6 +506,8 @@ def apply_grade(c, g, events):
     review = p.get("review", False) and p.get("sid") == sid
     if c.setdefault("told", {}).pop(sid, False):
         g = {**g, "unprompted": False}  # first answer after an explanation / lesson / "just tell me" is never unprompted
+    if g.get("confidence") == "guess":
+        g = {**g, "unprompted": False}  # a lucky guess isn't recall
     c["evidence"][sid].append({**g, "review": review, "ts": time.time()})
     lvl = c["levels"][sid]
     if c["phase"] == "final":
@@ -730,6 +733,9 @@ EVALUATION - BE STRICT
 - Never flatter. "Not quite - why would X happen if Y were true?" beats "Great try!".
 - misconception: one short sentence if the answer revealed a specific misconception, else "".
 - note: one sentence on what the answer got right/missed (the learner sees it), in the learner's language.
+- The learner may think out loud and may say how sure they were (<learner confidence="guess|fairly sure|sure">).
+  Grade the reasoning they show, not only the final answer: name the specific step or assumption that went
+  wrong. Grade correctness as usual whatever the confidence; the app applies the confidence rules.
 
 Levels: 0 unaware, 1 heard of it, 2 can follow along, 3 can do with help, 4 can do independently,
 5 can teach it / handle edge cases.
@@ -768,6 +774,14 @@ def instruction(c, command):
         return ("The learner asked 'just tell me': override Socratic mode for the pending question only. Give the "
                 "answer clearly and concisely (fill `visual` if the answer involves parties, data flow or steps), then ask a NEW question that re-tests the "
                 "same idea from a different angle. Grade nothing.")
+    if command == "hint":
+        n = c.get("hints", 1)
+        step = ("Point at what to look at, or ask one smaller guiding question" if n == 1 else
+                "Give the key step or idea they need, but still not the final answer, and mention that 'Just tell "
+                "me' shows the full answer")
+        return (f"The learner asked for hint {n} on the pending question. {step}. Do NOT give the answer and do not "
+                "teach beyond the hint. Then repeat the same question (same question_subskill_id and question_kind). "
+                "Grade nothing. No visual.")
     if command == "after final":
         if ph == "complete":
             nxt = next_chapter(c)
@@ -844,13 +858,17 @@ def instruction(c, command):
         if round_misses(c, f) + 1 >= ROUND_MISSES:
             parts.append("If this answer is NOT fully correct, this test round failed: say briefly what went wrong, "
                          "that a short re-explanation follows, and ask NO question (asks_question=false).")
+        else:
+            parts.append("If this answer is NOT fully correct: do not reveal the right answer. In 1-2 sentences say "
+                         "which step or claim is off and give the smallest nudge that lets them fix it, then ask them "
+                         "to try the SAME question again (same question_kind).")
         if would_reach_target(c, f):
             parts.append("If this answer IS fully correct, the topic is done: confirm in one sentence, say the next "
                          "topic follows, and ask NO question (asks_question=false).")
-        parts.append(f"Otherwise ask ONE new test question on {f}, of a different kind than the last ones "
-                     "(apply to a new case, explain why, spot the flaw in a claim, predict).")
+        parts.append(f"If it is fully correct, ask ONE new test question on {f}, of a different kind than the last "
+                     "ones (apply to a new case, explain why, spot the flaw in a claim, predict).")
     rev = review_candidate(c)
-    if rev and c["q_count"] % 4 == 3 and command not in ("focus", "harder", "easier"):
+    if rev and c["q_count"] % 4 == 3 and command not in ("focus", "harder", "easier", "hint"):
         parts.append(f"SPACED REVIEW: after grading, ask an unannounced review question on {rev} (do not say it is a "
                      f"review). Set question_subskill_id={rev}.")
         c["_review"] = rev
@@ -896,18 +914,19 @@ def related(c, doc, query, focus_sections=()):
     return "".join(f"<related_passage section=\"{ti}\">\n{t}\n</related_passage>\n" for ti, t in out)
 
 
-def turn(c, text, command=None):
+def turn(c, text, command=None, confidence=None):
     events = []
+    c["hints"] = c.get("hints", 0) + 1 if command == "hint" else 0
     if command in ("harder", "easier"):
         c["difficulty"] = max(-2, min(2, c["difficulty"] + (1 if command == "harder" else -1)))
     c.pop("_review", None)
     if command == "review" and c["phase"] in ("teaching", "complete"): c["reviewing"] = True
-    elif command: c["reviewing"] = False
+    elif command and command != "hint": c["reviewing"] = False  # a hint keeps the review going
     if command == "check" and c["focus"]: start_round(c, c["focus"])
     learner = text.strip() or {"review": "(start a review of due topics)", "check": "(finished the slides: test me)",
                                "next": "(next question)","start": "(session start)", "harder": "harder", "easier": "easier",
                                "just tell me": "just tell me", "focus": "(switched focus)",
-                               "after final": "(final assessment finished)"}.get(command, "")
+                               "after final": "(final assessment finished)", "hint": "(hint, please)"}.get(command, "")
     doc = load_doc(c["id"])
     f = sub(c, c["focus"])
     reviewing = c.get("reviewing", False)
@@ -919,28 +938,38 @@ def turn(c, text, command=None):
                     "</review_topic_source>\n" for x in sorted(grounding))
     shown = [d for k, d in c.get("decks", {}).items() if k.split(":")[0] == c["focus"]][-2:]
     if shown and not reviewing:
-        extra += "<slides_shown>\n" + "\n\n".join(f"## {x['title']}\n{x['body']}" for d in shown for x in d["slides"]) + "\n</slides_shown>\n"
+        extra += "<slides_shown>\n" + "\n\n".join(slide_text(x) for d in shown for x in d["slides"]) + "\n</slides_shown>\n"
     if not reviewing: extra += related(c, doc, f"{learner} {f['name']} {' '.join(f['key_points'])}", f["sections"])
     history = [{"role": m["role"], "content": m["api"]} for m in c["chat"][-40:] if m.get("api")]
     if history and history[0]["role"] == "assistant":
         history = history[1:]
-    msgs = history + [{"role": "user", "content": extra + state + f"\n<learner>\n{learner}\n</learner>"}]
+    tag = f'<learner confidence="{CONFIDENCE[confidence]}">' if confidence in CONFIDENCE else "<learner>"
+    msgs = history + [{"role": "user", "content": extra + state + f"\n{tag}\n{learner}\n</learner>"}]
     system = system_blocks(c, doc)
     if reviewing: system = system[:1]  # review turns don't need (or pay to cache) the current part's text
     t = call(SONNET, TutorTurn, system, msgs, "review turn" if reviewing else "tutor turn", c["id"])
 
-    old_q = (c.get("pending") or {}).get("sid")
+    old_pending = c.get("pending"); old_q = (old_pending or {}).get("sid")
     if command == "just tell me":
         if old_q: c["told"][old_q] = True
         c["fail_streak"] = 0
+    elif command == "hint":
+        if old_q: c["told"][old_q] = True  # the answer after a hint isn't unprompted
     else:
-        for g in t.grades: apply_grade(c, g.model_dump(), events)
+        for g in t.grades: apply_grade(c, {**g.model_dump(), "confidence": confidence}, events)
+        if command is None and old_q and stage(c) == "test" and any(g.subskill_id == old_q and g.verdict != "correct" for g in t.grades):
+            c["told"][old_q] = True  # they got a nudge: the retry isn't unprompted
     if c["fail_streak"] >= 2 and old_q:  # second miss in a row: the tutor was told to explain directly this turn
         c["told"][old_q] = True; c["fail_streak"] = 0
     c.pop("final_skip", None)
     if c.get("reviewing") and not due_topics(c): c["reviewing"] = False
     if t.misconception.strip():
         c["misconceptions"].append({"sid": c["focus"], "text": t.misconception.strip(), "ts": time.time()})
+    if confidence == "sure" and command != "hint":  # confident errors are the ones worth fixing first
+        for g in t.grades:
+            if g.verdict == "incorrect":
+                c["misconceptions"].append({"sid": g.subskill_id, "confident": True, "ts": time.time(),
+                                            "text": f"CONFIDENTLY WRONG on {sub(c, g.subskill_id)['name'] if g.subskill_id in c['levels'] else g.subskill_id}. What they missed: {g.note}"})
     if command == "start" and c["chapter"] not in c["started"]: c["started"].append(c["chapter"])
     mine = {s["id"] for s in active(c)}
     if c["phase"] == "diagnostic":
@@ -961,11 +990,12 @@ def turn(c, text, command=None):
     advance_phase(c, events)
     if c["phase"] == "final" and (nxt := next_chapter(c)) and chapter(c, nxt)["status"] == "new":
         start_expand(c, nxt)  # prefetch the next part while the learner takes the final
-    if c["phase"] != "diagnostic": c["q_count"] += 1
+    if c["phase"] != "diagnostic" and command != "hint": c["q_count"] += 1
     qsid = t.question_subskill_id if t.question_subskill_id in c["levels"] else c["focus"]
     if qsid != old_q or command == "focus" or any("phase" in e for e in events): c["fail_streak"] = 0
     c["pending"] = {"sid": qsid, "kind": t.question_kind, "review": c.get("_review") == qsid}
-    if not t.asks_question or stage(c) == "learn": c["pending"] = None  # nothing open: slides or a button come next
+    if command == "hint" and old_pending: c["pending"] = old_pending  # same question, asked again
+    if (not t.asks_question and command != "hint") or stage(c) == "learn": c["pending"] = None  # nothing open: slides or a button come next
     c.pop("_review", None)
     if events: snapshot(c)
 
@@ -979,6 +1009,14 @@ def turn(c, text, command=None):
                       "visual": "" if quiet else t.visual.strip(), "focus": c["focus"], "pages": pages,
                       "events": events, "grades": [g.model_dump() for g in t.grades], "ts": now, "api": t.message})
     return c
+
+
+def slide_text(x):
+    """A slide as the tutor sees it, with the learner's prediction (made before reading it) when there is one.
+    Predictions are context for the test, never graded."""
+    pred = (f"\n(Before this slide the learner was asked: {x['predict']}\nTheir prediction: {x['prediction']})"
+            if x.get("predict") and x.get("prediction") else "")
+    return f"## {x['title']}\n{x['body']}{pred}"
 
 
 def explained(c, visual, quiet):
@@ -1047,8 +1085,12 @@ tested on it right after.
   flows, who learns what, comparisons), drawn from an icon library. Use it on AT MOST 2 slides, where a picture
   explains better than words. "" otherwise.
 - figure_page: a physical PDF page whose figure/table helps (from the list given only), else 0.
+- predict: on 1-2 slides only (never the first or the recap), one short question the learner tries to answer
+  BEFORE that slide is shown: they can reason it out from the earlier slides or common sense, and this slide's
+  body then answers it (e.g. "What do you expect happens to X if we double Y?"). The title must not give the
+  answer away. "" on every other slide.
 - The last slide recaps the 2-3 things the learner must be able to explain.
-- Be faithful to the document; use its notation. Never quiz on the slides."""
+- Be faithful to the document; use its notation. Apart from predict, never quiz on the slides."""
 
 REMEDIAL = """This is a RE-EXPLANATION. The learner was tested and got things wrong (their errors are below).
 Build the deck around those errors: start from what they got wrong, explain the right idea from a different
@@ -1069,10 +1111,12 @@ def make_deck(c, sid, kind):
     d = call(DECK_MODEL, Deck, DECK_PROMPT, [{"role": "user", "content": user}], "slides", c["id"],
              max_tokens=4000, effort="low").model_dump()
     d["slides"] = d["slides"][:6]
-    seen = 0
-    for x in d["slides"]:  # ponytail: hard cap of 2 drawn visuals per deck (~$0.03 each)
+    seen = asked = 0
+    for i, x in enumerate(d["slides"]):  # ponytail: hard cap of 2 drawn visuals per deck (~$0.03 each)
         if x["visual"].strip(): seen += 1
         if seen > 2: x["visual"] = ""
+        if x["predict"].strip(): asked += 1
+        if asked > 2 or i == 0: x["predict"] = ""  # at most 2 predictions, never before the first slide
         if x["figure_page"] not in s["figure_pages"] + s["pages"]: x["figure_page"] = 0
     return d
 
@@ -1171,9 +1215,13 @@ def delete_course(cid: str):
     with LOCK: load(cid); shutil.rmtree(cdir(cid)); return {"ok": True}
 
 
+CONFIDENCE = {"guess": "guess", "fairly": "fairly sure", "sure": "sure"}
+
+
 class TurnReq(BaseModel):
     text: str = ""
     command: str | None = None
+    confidence: Literal["guess", "fairly", "sure"] | None = None
     focus: str | None = None
     target: int | None = None
     chapter: str | None = None
@@ -1183,8 +1231,10 @@ class TurnReq(BaseModel):
 def post_turn(cid: str, req: TurnReq):
     with LOCK:
         c = load(cid)
-        if req.command not in (None, "start", "harder", "easier", "just tell me", "focus", "after final", "review", "check", "next"):
+        if req.command not in (None, "start", "harder", "easier", "just tell me", "focus", "after final", "review", "check", "next", "hint"):
             raise HTTPException(400, "unknown command")
+        if req.command == "hint" and (c["phase"] in ("diagnostic", "final") or not c.get("pending")):
+            raise HTTPException(400, "Hints aren't available here.")
         if req.command == "focus":
             if req.focus not in c["levels"]: raise HTTPException(400, "unknown subskill")
             ch = sub(c, req.focus)["chapter"]
@@ -1193,7 +1243,7 @@ def post_turn(cid: str, req: TurnReq):
             if c["phase"] == "diagnostic": c["phase"] = "teaching"  # skipping the diagnostic: everything starts at 0
             if ch not in c["started"]: c["started"].append(ch)
         if not req.text.strip() and not req.command: raise HTTPException(400, "empty message")
-        turn(c, req.text[:8000], req.command)
+        turn(c, req.text[:8000], req.command, req.confidence)
         save(c)
         return public(c)
 
@@ -1355,6 +1405,24 @@ def deck(cid: str, sid: str):
         with LOCK:
             c = load(cid); c.setdefault("decks", {})[key] = d; save(c)
     return {"key": key, "kind": kind, **c["decks"][key], "cost": round(course_costs()[cid], 4)}
+
+
+class PredictReq(BaseModel):
+    deck: str
+    slide: int
+    text: str
+
+
+@app.post("/api/courses/{cid}/predict")
+def predict(cid: str, req: PredictReq):
+    """Keep the learner's prediction on the slide it was made for; the next test turn sees it."""
+    with LOCK:
+        c = load(cid)
+        slides = c.get("decks", {}).get(req.deck, {}).get("slides", [])
+        if not 0 <= req.slide < len(slides) or not slides[req.slide].get("predict"): raise HTTPException(404)
+        slides[req.slide]["prediction"] = req.text.strip()[:2000]
+        save(c)
+    return {"ok": True}
 
 
 class FocusReq(BaseModel):

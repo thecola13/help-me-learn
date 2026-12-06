@@ -121,7 +121,15 @@ page would take about an hour for a 300-page book.
 - **Asset gallery.** http://127.0.0.1:8765/static/assets.html shows every icon, demo scenes
   (splitting a bill, weather stations feeding a forecast, with vs without a cache, a class vote)
   and a JSON playground.
-- **Buttons.** Harder, Easier, Just tell me, and Show progress (the ASCII skill map).
+- **Buttons.** Harder, Easier, Hint, Just tell me, and Show progress (the ASCII skill map).
+- **Struggle first.** Some slides ask you to predict before they're shown; your prediction is passed to the
+  tutor as context and never graded. On a first wrong answer the tutor names the step that's off and gives a
+  nudge, and you retry the same question; a second miss brings re-explanation slides. **Hint** gives up to two
+  nudges, each stronger than the last, before Just tell me. An answer after a hint or nudge never counts as
+  unaided recall.
+- **How sure?** Mark an answer Guessing, Fairly sure or Sure. A correct guess doesn't count toward a level;
+  a confident mistake is logged as a priority misconception that the re-explanation slides address. Think
+  out loud in your answers: the tutor grades the reasoning, not just the final answer.
 - **Voice.** Click the mic, speak (English or Italian), and click again. whisper.cpp
   transcribes it locally.
 - **Listening.** Every slide, tutor message, Explanation page and "ask about this" answer has a

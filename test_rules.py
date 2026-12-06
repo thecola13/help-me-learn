@@ -150,6 +150,45 @@ assert c["told"].get("s1") is True
 c = course(); app.explained(c, "x", quiet=True); app.explained(c, "", quiet=False)
 assert "s1" not in c["told"]
 
+# confidence: a correct guess is not recall; a confident error is logged as a priority misconception
+c = course(); ev = []
+for _ in range(3): app.apply_grade(c, {**g(), "confidence": "guess"}, ev)
+assert c["levels"]["s1"] == 0 and not any(e["unprompted"] for e in c["evidence"]["s1"]), "guesses never raise a level"
+
+# turn-level rules (hints, nudges, confidence, predictions) with the model call faked
+DOC = {"kind": "markdown", "title": "T", "macros": {}, "sections": [{"id": "x1", "chapter": "c1", "pages": [],
+       "figure_pages": [], "title": "A", "text": "a", "labels": []}], "chapters": []}
+real = (app.call, app.load_doc, app.related)
+seen = []
+def fake(verdict=None, sid="s1", asks=True):
+    def call(model, schema, system, messages, op, cid=None, **k):
+        seen.append(messages[-1]["content"])
+        gr = [app.Grade(subskill_id=sid, verdict=verdict, unprompted=True, kind="recall", proposed_level=3, note="n")] if verdict else []
+        return app.TutorTurn(grades=gr, placements=[], misconception="", message="m", visual="", diagram_mermaid="",
+                             show_pages=[], focus_subskill_id=sid, question_subskill_id=sid, question_kind="recall", asks_question=asks)
+    app.call = call
+app.load_doc = lambda cid: DOC; app.related = lambda *a, **k: ""
+c = course(); c["todo"] = {"s1": None, "s2": None}; c["round"] = {"s1": 0, "s2": 0}
+c["pending"] = {"sid": "s1", "kind": "recall", "review": False}
+fake(); app.turn(c, "", "hint")
+assert c["hints"] == 1 and c["told"]["s1"] and c["pending"]["sid"] == "s1" and c["evidence"]["s1"] == [], "a hint grades nothing, keeps the question, marks it prompted"
+assert "hint 1" in seen[-1]
+fake("correct"); app.turn(c, "", "hint")
+assert c["hints"] == 2 and "Just tell me" in seen[-1] and c["evidence"]["s1"] == [], "second hint is stronger; still no grading"
+c = course(); c["todo"] = {"s1": None, "s2": None}; c["round"] = {"s1": 0, "s2": 0}
+c["pending"] = {"sid": "s1", "kind": "recall", "review": False}
+fake("incorrect"); app.turn(c, "wrong", confidence="sure")
+assert "try the SAME question again" in seen[-1] and 'confidence="sure"' in seen[-1]
+assert c["told"]["s1"] and c["hints"] == 0, "after a nudge the retry isn't unprompted"
+assert c["misconceptions"][-1].get("confident") and c["misconceptions"][-1]["sid"] == "s1", "confident error is flagged"
+assert c["todo"].get("s1") is None, "one miss is not a failed round"
+fake("incorrect"); app.turn(c, "still wrong")
+assert "this test round failed" in seen[-1] and c["todo"]["s1"] == "remedial", "second miss -> re-explanation slides"
+# predictions reach the tutor as context only
+x = {"title": "T", "predict": "What happens?", "prediction": "it doubles", "body": "b"}
+assert "it doubles" in app.slide_text(x) and app.slide_text({**x, "prediction": ""}) == "## T\nb"
+app.call, app.load_doc, app.related = real
+
 # budget: a request that could exceed the monthly cap is refused before it is sent
 import json, tempfile, pathlib
 app.SETTINGS = pathlib.Path(tempfile.mkdtemp()) / "s.json"
