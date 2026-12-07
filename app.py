@@ -17,7 +17,7 @@ from typing import Literal
 
 import anthropic
 import pymupdf
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
@@ -29,7 +29,7 @@ except Exception:  # ponytail: OCR is optional; text layer is the fallback
     ocr = None
 
 ROOT = Path(__file__).parent
-DATA = ROOT / "data"
+DATA = Path(os.environ.get("HML_DATA") or ROOT / "data")  # HML_DATA: a separate data folder (e.g. a clean first run)
 DATA.mkdir(exist_ok=True)
 LEDGER = DATA / "ledger.jsonl"
 SETTINGS = DATA / "settings.json"
@@ -48,8 +48,10 @@ DEFAULT_BUDGET = 10.0                 # USD per calendar month
 #   claude_api   - key.txt, billed per token, guarded by the monthly budget
 #   claude_plan  - the claude CLI logged in with a Claude Pro/Max plan
 #   chatgpt_plan - the codex CLI logged in with a ChatGPT plan; SONNET calls use the "strong" model, HAIKU the "fast" one
-KEY = ROOT / "key.txt"
-PROVIDERS = ("claude_api", "claude_plan", "chatgpt_plan")
+#   openai_api   - the codex CLI with an OpenAI API key, in its own CODEX_HOME so the user's ChatGPT login is untouched
+KEY = ROOT / "key.txt" if DATA == ROOT / "data" else DATA / "key.txt"
+CODEX_API_HOME = DATA / "codex"  # inside data/: gitignored; holds the OpenAI key (auth.json) and nothing else of ours
+PROVIDERS = ("claude_api", "claude_plan", "chatgpt_plan", "openai_api")
 OPENAI_DEFAULT = {"strong": "gpt-6.2-sol", "fast": "gpt-6-luna"}
 
 
@@ -261,7 +263,7 @@ def call_cli(model, schema, system, messages, op, cid, effort):
     else: prompt = "\n\n".join(f"<{m['role']}>\n{_text(m['content'])}\n</{m['role']}>" for m in messages) + \
         "\n\nReply as the assistant to the last user message."
     t0 = time.time()
-    if backend() == "chatgpt_plan": return _run_codex(model, schema, sys_text, prompt, op, cid, effort, t0)
+    if backend() in ("chatgpt_plan", "openai_api"): return _run_codex(model, schema, sys_text, prompt, op, cid, effort, t0)
     with tempfile.NamedTemporaryFile("w", suffix=".txt") as sf:  # a whole part can exceed the argv limit
         sf.write(sys_text); sf.flush()
         return _run_cli(model, schema, sf.name, prompt, op, cid, effort, t0)
@@ -281,7 +283,8 @@ def strict_schema(s):
 
 def log_plan(model, op, cid, t0, i, o, cr, cw):
     row = {"ts": time.time(), "model": model, "op": op, "course": cid, "in": i, "out": o, "cache_read": cr,
-           "cache_write": cw, "secs": round(time.time() - t0, 1), "usd": 0.0, "plan": True}  # covered by the plan
+           "cache_write": cw, "secs": round(time.time() - t0, 1), "usd": 0.0, "plan": backend() != "openai_api"}
+    if backend() == "openai_api": row["untracked"] = True  # billed by OpenAI to the key; prices for these models aren't known here
     with BUDGET_LOCK, LEDGER.open("a") as f: f.write(json.dumps(row) + "\n")
 
 
@@ -296,13 +299,18 @@ def _run_codex(model, schema, sys_text, prompt, op, cid, effort, t0):
                                 "-c", f"model_reasoning_effort={effort}", "--output-schema", str(d / "schema.json"),
                                 "-o", str(d / "out.json"), "--sandbox", "read-only", "--skip-git-repo-check",
                                 "--ephemeral", "--ignore-user-config", "--json", "-C", str(d), "-"],
-                               input=prompt, capture_output=True, text=True, timeout=600)
-            out = json.loads((d / "out.json").read_text())
+                               input=prompt, capture_output=True, text=True, timeout=600,
+                               env={**os.environ, "CODEX_HOME": str(CODEX_API_HOME)} if backend() == "openai_api" else None)
         except FileNotFoundError:
-            raise HTTPException(500, "ChatGPT mode needs the Codex CLI. Connect it in Settings.")
-        except (json.JSONDecodeError, subprocess.TimeoutExpired):
-            err = [l for l in r.stdout.splitlines() if '"error"' in l] if "r" in locals() else []
-            raise HTTPException(502, f"Codex gave no answer{': ' + err[-1][:300] if err else ''}. Check Settings, then retry.")
+            raise HTTPException(500, "ChatGPT and OpenAI modes need the Codex CLI: npm install -g @openai/codex")
+        except subprocess.TimeoutExpired:
+            raise HTTPException(502, "Codex took over 10 minutes and was stopped. Retry.")
+        try: out = json.loads((d / "out.json").read_text())
+        except (OSError, json.JSONDecodeError):  # e.g. a rejected key: codex exits without an answer
+            if re.search(r"401 Unauthorized|Incorrect API key|invalid_api_key", r.stdout + r.stderr):
+                raise HTTPException(502, "OpenAI rejected the API key (401). Paste a valid key in Settings.")
+            err = [l for l in (r.stdout + r.stderr).splitlines() if "error" in l.lower()]
+            raise HTTPException(502, f"Codex gave no answer{': ' + err[-1][-300:] if err else ''}. Check Settings, then retry.")
     u = next((json.loads(l)["usage"] for l in r.stdout.splitlines()[::-1] if '"turn.completed"' in l), {})
     log_plan(m, op, cid, t0, u.get("input_tokens", 0), u.get("output_tokens", 0), u.get("cached_input_tokens", 0), 0)
     return schema.model_validate(out)
@@ -333,8 +341,9 @@ def call(model, schema, system, messages, op, cid=None, max_tokens=8000, effort=
     est = reserve(model, system, messages, max_tokens)
     try:
         t0 = time.time()
-        r = _client(api_key()).messages.parse(model=model, max_tokens=max_tokens, system=system, messages=messages,
-                                  output_format=schema, output_config={"effort": effort})
+        try: r = _client(api_key()).messages.parse(model=model, max_tokens=max_tokens, system=system, messages=messages,
+                                               output_format=schema, output_config={"effort": effort})
+        except anthropic.AuthenticationError: raise HTTPException(502, "Anthropic rejected the API key. Paste a valid one in Settings.")
         u = r.usage
         row = {"ts": time.time(), "model": model, "op": op, "course": cid, "in": u.input_tokens,
                "out": u.output_tokens, "cache_read": u.cache_read_input_tokens or 0,
@@ -373,7 +382,7 @@ Rules:
 
 
 def outline(doc, chid=None):
-    return "\n".join(f"{'>> ' if ch['id'] == chid else ''}{ch['title']}" + (" (appendix)" if ch["appendix"] else "")
+    return "\n".join(f"{'>> ' if ch['id'] == chid else ''}{ch['title']}" + (part_tag(ch) if ch["appendix"] else "")
                      for ch in doc["chapters"])
 
 
@@ -495,11 +504,13 @@ def start_expand(c, chid):
             if m: snapshot(c2)
             save(c2)
         if m and c2["chapter"] == chid: prefetch_probe(cid)
+        if m and c2.get("problems"): link_problems(cid, chid)
     threading.Thread(target=work, daemon=True).start()
 
 
 # ---------------------------------------------------------------- the methodology, in code
 
+def part_tag(ch): return " (reading material)" if ch.get("role") == "material" else " (appendix)"
 def chapter(c, chid): return next(ch for ch in c["chapters"] if ch["id"] == chid)
 def active(c): return [s for s in c["map"]["subskills"] if s["chapter"] == c["chapter"]]
 def sub(c, sid): return next(s for s in c["map"]["subskills"] if s["id"] == sid)
@@ -877,7 +888,7 @@ def system_blocks(c, doc):
     lines = []
     for ch in c["chapters"]:
         mark = ">> " if ch["id"] == c["chapter"] else ""
-        lines.append(f"{mark}PART {ch.get('name') or ch['title']}" + (" (appendix)" if ch["appendix"] else "") +
+        lines.append(f"{mark}PART {ch.get('name') or ch['title']}" + (part_tag(ch) if ch["appendix"] else "") +
                      ("" if ch["status"] == "ready" else " [not opened yet]"))
         for s in c["map"]["subskills"]:
             if s["chapter"] == ch["id"]:
@@ -1215,7 +1226,7 @@ def explained(c, visual, quiet):
 def new_course(cid, filename, doc):
     return {"id": cid, "filename": filename, "kind": doc["kind"], "title": doc["title"],
             "pages": len(doc.get("pages", [])), "macros": doc["macros"], "created": time.time(),
-            "chapters": [{"id": ch["id"], "title": ch["title"], "appendix": ch["appendix"], "chars": ch["chars"],
+            "chapters": [{"id": ch["id"], "title": ch["title"], "appendix": ch["appendix"], "chars": ch["chars"], "role": ch.get("role"),
                           "status": "new", "name": "", "summary": "", "done": False, "error": ""}
                          for ch in doc["chapters"]],
             "chapter": None, "started": [], "map": {"title": doc["title"], "summary": "", "subskills": []},
@@ -1368,14 +1379,26 @@ def list_courses():
 
 
 @app.post("/api/courses")
-def create_course(files: list[UploadFile] = File(...)):
-    raw, total = {}, 0
+def create_course(files: list[UploadFile] = File(...), roles: str | None = Form(None), name: str | None = Form(None)):
+    """One document (roles omitted), or several files each marked lecture / material / exercises (roles: a JSON
+    list aligned with files: names can repeat across folders)."""
+    items, total = [], 0
     for f in files:
         data = f.file.read(); total += len(data)
-        if total > 150_000_000: raise HTTPException(413, "Upload is too large (150 MB max).")
-        raw[(f.filename or "file").lstrip("/")] = data
+        if total > 300_000_000: raise HTTPException(413, "Upload is too large (300 MB max).")
+        items.append(((f.filename or "file").lstrip("/"), data))
+    sheets, pdf = [], None
     try:
-        doc = ingest.parse(raw)
+        if roles:
+            rl = json.loads(roles)
+            if len(rl) != len(items) or not set(rl) <= {"lecture", "material", "exercises"}: raise ValueError("bad roles")
+            sheets = [(n, sheet_text(n, d)) for (n, d), r in zip(items, rl) if r == "exercises"]  # fail early, not later
+            doc, pdf = ingest.combine([(n, d, r) for (n, d), r in zip(items, rl) if r != "exercises"])
+        else:
+            raw = dict(items)
+            doc = ingest.parse(raw)
+            if doc["kind"] == "pdf": pdf = next(v for k, v in raw.items() if k.lower().endswith(".pdf"))
+    except HTTPException: raise
     except Exception as e:
         raise HTTPException(400, f"Couldn't read that upload: {e}")
     if doc["kind"] == "pdf" and ocr is None and sum(len(p["text"]) for p in doc["pages"]) < 200:
@@ -1383,10 +1406,15 @@ def create_course(files: list[UploadFile] = File(...)):
     cid = uuid.uuid4().hex[:10]
     d = cdir(cid); d.mkdir()
     try:
-        if doc["kind"] == "pdf": (d / "source.pdf").write_bytes(next(v for k, v in raw.items() if k.lower().endswith(".pdf")))
+        if pdf: (d / "source.pdf").write_bytes(pdf)  # several PDFs: merged, so page numbers match the doc
         save_doc(cid, doc)
-        name = files[0].filename.split("/")[0] if len(files) > 1 else files[0].filename
-        c = new_course(cid, name or "document", doc)
+        fname = name or (files[0].filename.split("/")[0] if len(files) > 1 else files[0].filename)
+        c = new_course(cid, (fname or "document").strip()[:120], doc)
+        if name and name.strip(): c["title"] = c["map"]["title"] = name.strip()[:120]  # the learner named the course
+        if sheets:
+            (d / "sheets").mkdir()
+            for i, (n, t) in enumerate(sheets): (d / "sheets" / f"{i}.txt").write_text(t)
+            c["sheets"] = [{"name": n, "status": "reading", "error": ""} for n, _ in sheets]
         first = next(ch["id"] for ch in doc["chapters"] if not ch["appendix"])
         m, doc = expand_call(cid, first)  # only the first part is mapped now; the rest when opened
         merge(c, first, m, doc); activate(c, first); snapshot(c)
@@ -1395,12 +1423,14 @@ def create_course(files: list[UploadFile] = File(...)):
     except Exception:
         shutil.rmtree(d, ignore_errors=True); raise
     prefetch_probe(cid)
+    if sheets: read_sheets(cid)
     return public(c)
 
 
 @app.get("/api/courses/{cid}")
 def get_course(cid: str):
     c = load(cid)
+    if any(x["status"] == "reading" for x in c.get("sheets", [])): read_sheets(cid)  # resumes after a restart; no-op if running
     if c["kind"] == "pdf" and c["chapter"]: upgrade_ocr(cid, c["chapter"])  # resumes after a restart (pages are cached)
     return public(c)
 
@@ -1562,7 +1592,8 @@ def costs():
     days = defaultdict(float)
     for r in this: days[time.strftime("%Y-%m-%d", time.localtime(r["ts"]))] += r["usd"]
     spent, cap = round(sum(r["usd"] for r in this), 4), budget()
-    return {"month": m, "backend": backend(), "spent": spent, "budget": cap, "warn": spent >= 0.8 * cap, "blocked": spent >= cap,
+    st = settings()
+    return {"month": m, "backend": backend(), "setup_done": "backend" in st or bool(st.get("onboarded")), "spent": spent, "budget": cap, "warn": spent >= 0.8 * cap, "blocked": spent >= cap,
             "by_op": dict(sorted(by_op.items(), key=lambda kv: -kv[1]["usd"])),
             "by_day": {k: round(v, 4) for k, v in sorted(days.items())}, "all_time": round(sum(r["usd"] for r in rows), 4),
             "recent": this[-15:][::-1]}
@@ -1835,28 +1866,109 @@ Skip instructions, headers, marks, and anything that isn't a problem."""
 def problem(c, pid): return next(p for p in c.get("problems", []) if p["id"] == pid)
 
 
-@app.post("/api/courses/{cid}/problems")
-def add_sheet(cid: str, files: list[UploadFile] = File(...)):
-    raw = {(f.filename or "file").lstrip("/"): f.file.read() for f in files}
-    if sum(map(len, raw.values())) > 50_000_000: raise HTTPException(413, "That file is too large (50 MB max).")
-    try: doc = ingest.parse(raw)
-    except Exception as e: raise HTTPException(400, f"Couldn't read that file: {e}")
-    text = "\n\n".join(x["text"] for x in doc["sections"]).strip() or "\n\n".join(p.get("text", "") for p in doc.get("pages", [])).strip()
-    if len(text) < 20: raise HTTPException(400, "No text found in that file (scanned sheets aren't supported yet).")
+class Link(BaseModel):
+    problem_id: str
+    topic_ids: list[str]
+
+
+class Links(BaseModel):
+    links: list[Link]
+
+
+LINK_PROMPT = """For each problem, list the ids of the topics below that solving it needs. A problem may need none of
+them: give an empty list. Use only ids from the list."""
+
+
+def sheet_text(name, data):
+    try: d = ingest.parse_one(name, data)
+    except Exception as e: raise HTTPException(400, f"Couldn't read {name}: {e}")
+    if d is None: raise HTTPException(400, f"{name}: use a PDF, PowerPoint, Word, Markdown or text file for exercises.")
+    text = "\n\n".join(s["text"] for s in d["sections"]).strip()
+    if len(text) < 20: raise HTTPException(400, f"No text found in {name} (scanned sheets aren't supported yet).")
+    return text
+
+
+def chunks(text, n=50_000):
+    """Paragraph-aligned pieces. ponytail: a problem straddling a cut is split in two; fine for exercise sheets."""
+    out, buf = [], ""
+    for para in re.split(r"(\n\s*\n)", text):
+        if len(buf) + len(para) > n and buf.strip(): out.append(buf); buf = ""
+        buf += para
+    return out + [buf] if buf.strip() else out
+
+
+def extract_problems(cid, name, text):
+    """Haiku copies the problems out (in ~50k-char pieces) and links them to the topics mapped so far;
+    link_problems adds the topics of parts mapped later."""
     c = load(cid)
     topics = "\n".join(f"{s['id']}: {s['name']}" for s in c["map"]["subskills"])
-    t = call(HAIKU, Sheet, SHEET_PROMPT, [{"role": "user", "content": f"Course topics:\n{topics}\n\n<sheet>\n{text[:60_000]}\n</sheet>"}],
-             "problem sheet", cid, max_tokens=16000, effort="low")
-    if not t.problems: raise HTTPException(400, "No problems found in that file.")
-    name = files[0].filename or "sheet"
+    found = [pb for part in chunks(text) for pb in call(
+        HAIKU, Sheet, SHEET_PROMPT, [{"role": "user", "content": f"Course topics:\n{topics}\n\n<sheet>\n{part}\n</sheet>"}],
+        "problem sheet", cid, max_tokens=16000, effort="low").problems]
+    if not found: raise HTTPException(400, f"No problems found in {name}.")
     with LOCK:
         c = load(cid); have = c.setdefault("problems", [])
-        for pb in t.problems:
+        for pb in found:
             have.append({"id": f"p{len(have) + 1}", "sheet": name, "title": pb.title.strip()[:80], "statement": pb.statement.strip(),
                          "solution": pb.solution.strip(), "topics": [x for x in pb.topics if x in c["levels"]], "status": "new"})
         save(c)
-        cut = f"Only the first ~{60_000 // 2000} pages were read; split the sheet to add the rest." if len(text) > 60_000 else ""
-        return {**public(c), "sheet_note": cut}
+    return len(found)
+
+
+def link_problems(cid, chid):
+    """A part was just mapped: link the learner's problems to its topics (one cheap Haiku call)."""
+    try:
+        c = load(cid); ps = c.get("problems", []); ss = [s for s in c["map"]["subskills"] if s["chapter"] == chid]
+        if not ps or not ss: return
+        user = ("Topics:\n" + "\n".join(f"{s['id']}: {s['name']}: {s['description']}" for s in ss) + "\n\nProblems:\n" +
+                "\n\n".join(f"{p['id']}: {p['title']}\n{p['statement'][:600]}" for p in ps))
+        t = call(HAIKU, Links, LINK_PROMPT, [{"role": "user", "content": user}], "link problems", cid, max_tokens=4000, effort="low")
+        with LOCK:
+            c = load(cid); ok = {s["id"] for s in ss}; byid = {p["id"]: p for p in c.get("problems", [])}
+            for l in t.links:
+                if l.problem_id in byid: byid[l.problem_id]["topics"] += [x for x in l.topic_ids if x in ok and x not in byid[l.problem_id]["topics"]]
+            save(c)
+    except Exception as e: print(f"linking problems to {cid}/{chid} failed: {e}")  # problems stay workable, just ungraded
+
+
+SHEET_JOBS = set()
+
+
+def read_sheets(cid):
+    """Background: the exercise files given with the course (text kept on disk, so a failure can be retried)."""
+    if cid in SHEET_JOBS: return
+    SHEET_JOBS.add(cid)
+
+    def work():
+        try:
+            for i, sh in enumerate(load(cid).get("sheets", [])):
+                if sh["status"] != "reading": continue
+                try: extract_problems(cid, sh["name"], (cdir(cid) / "sheets" / f"{i}.txt").read_text()); st, err = "ready", ""
+                except Exception as e: st, err = "failed", str(getattr(e, "detail", "") or e)[:200]
+                with LOCK:
+                    c = load(cid); c["sheets"][i].update(status=st, error=err); save(c)
+        except HTTPException: pass  # course deleted meanwhile
+        finally: SHEET_JOBS.discard(cid)
+    threading.Thread(target=work, daemon=True).start()
+
+
+@app.post("/api/courses/{cid}/sheets/{i}/retry")
+def retry_sheet(cid: str, i: int):
+    with LOCK:
+        c = load(cid)
+        if not 0 <= i < len(c.get("sheets", [])): raise HTTPException(404)
+        c["sheets"][i].update(status="reading", error=""); save(c)
+    read_sheets(cid)
+    return public(c)
+
+
+@app.post("/api/courses/{cid}/problems")
+def add_sheet(cid: str, files: list[UploadFile] = File(...)):
+    f = files[0]; data = f.file.read()
+    if len(data) > 50_000_000: raise HTTPException(413, "That file is too large (50 MB max).")
+    name = (f.filename or "sheet").lstrip("/")
+    extract_problems(cid, name, sheet_text(name, data))
+    return public(load(cid))
 
 
 def start_problem(c, pid):
@@ -1961,6 +2073,9 @@ def connections():
     else:
         ok = "ChatGPT" in c
         out["chatgpt_plan"] = {"ready": ok, "installed": True, "detail": "Logged in with ChatGPT" if ok else "Not logged in with ChatGPT"}
+    k = (CODEX_API_HOME / "auth.json").exists()
+    out["openai_api"] = {"ready": k and c is not None, "installed": c is not None,
+                         "detail": "Key saved" if k else "No key yet"}
     return out
 
 
@@ -1972,13 +2087,15 @@ def codex_models():
 
 @app.get("/api/settings")
 def get_settings():
-    return {"backend": backend(), "connections": connections(), "openai_models": settings().get("openai_models") or OPENAI_DEFAULT,
+    st = settings()
+    return {"backend": backend(), "setup_done": "backend" in st or bool(st.get("onboarded")), "connections": connections(), "openai_models": settings().get("openai_models") or OPENAI_DEFAULT,
             "codex_models": codex_models(), "claude_models": {"strong": SONNET, "fast": HAIKU}}
 
 
 class SettingsReq(BaseModel):
     backend: str | None = None
     api_key: str | None = None
+    openai_key: str | None = None
     openai_models: dict[str, str] | None = None
 
 
@@ -1988,6 +2105,17 @@ def put_settings(req: SettingsReq):
         k = req.api_key.strip()
         if k and not k.startswith("sk-ant-"): raise HTTPException(400, "That doesn't look like an Anthropic API key (sk-ant-…).")
         KEY.write_text(k); KEY.chmod(0o600)
+    if req.openai_key is not None:
+        k = req.openai_key.strip()
+        if not k: shutil.rmtree(CODEX_API_HOME, ignore_errors=True)
+        elif not k.startswith("sk-") or k.startswith("sk-ant-"):
+            raise HTTPException(400, "That doesn't look like an OpenAI API key (sk-…).")
+        else:
+            CODEX_API_HOME.mkdir(exist_ok=True)
+            try: r = subprocess.run(["codex", "login", "--with-api-key"], input=k, capture_output=True, text=True, timeout=30,
+                                    env={**os.environ, "CODEX_HOME": str(CODEX_API_HOME)})
+            except FileNotFoundError: raise HTTPException(400, "OpenAI keys go through the Codex CLI: npm install -g @openai/codex")
+            if r.returncode: raise HTTPException(400, f"Codex refused the key: {(r.stderr or r.stdout)[-200:]}")
     if req.openai_models is not None:
         if set(req.openai_models) != {"strong", "fast"} or not all(re.fullmatch(r"[\w.\-]{1,60}", v) for v in req.openai_models.values()):
             raise HTTPException(400, "Pick a model for both roles.")
@@ -1996,6 +2124,21 @@ def put_settings(req: SettingsReq):
         if req.backend not in PROVIDERS: raise HTTPException(400, "unknown provider")
         save_settings(backend=req.backend)
     return get_settings()
+
+
+class Ping(BaseModel):
+    answer: str
+
+
+@app.post("/api/settings/test")
+def test_connection():
+    """One tiny real call on the chosen provider: being logged in doesn't prove calls work."""
+    t0 = time.time()
+    r = call(HAIKU, Ping, "Reply in JSON.", [{"role": "user", "content": "What is 7 times 6? Answer with the number only."}],
+             "connection test", None, max_tokens=50, effort="low")
+    ok = "42" in r.answer
+    if ok: save_settings(onboarded=True)
+    return {"ok": ok, "secs": round(time.time() - t0, 1), "backend": backend()}
 
 
 LOGINS = {"claude_plan": ["claude", "auth", "login", "--claudeai"], "chatgpt_plan": ["codex", "login"]}
@@ -2055,4 +2198,4 @@ if __name__ == "__main__":
         except Exception as e: print("TTS unavailable:", e)
     threading.Thread(target=warm, daemon=True).start()
     import uvicorn
-    uvicorn.run(app, host="127.0.0.1", port=8765)
+    uvicorn.run(app, host="127.0.0.1", port=int(os.environ.get("HML_PORT", 8765)))

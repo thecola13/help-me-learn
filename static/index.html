@@ -77,6 +77,10 @@ main{display:flex;flex-direction:column;min-width:0;min-height:0;height:100%;ove
 .stat{background:var(--bg);border-radius:8px;padding:8px 10px}
 .stat b{display:block;font-size:20px}
 .mis li{font-size:13px;margin-bottom:4px}
+.blist{padding-left:22px;margin:12px 0}.blist li{display:flex;gap:8px;align-items:center;margin-bottom:6px}
+.blist .bn{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.blist select,#bname{font:inherit;padding:4px 6px;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--ink)}
+.found{margin-top:10px;padding:10px 12px;border-radius:var(--radius);background:var(--panel);border:1px solid var(--line)}
 .plist{list-style:none;padding:0;margin:0 0 8px}.plist li{display:flex;justify-content:space-between;gap:8px;font-size:13px;margin-bottom:4px}
 .demo{margin:18px 0;border:1px solid var(--line);border-radius:12px;padding:14px}
 .demo iframe{width:100%;height:500px;border:0;display:block;color-scheme:normal}
@@ -235,12 +239,13 @@ textarea{overflow-y:hidden}
 
 <section id="home">
   <div id="drop" class="drop" tabindex="0" role="button" aria-label="Upload a PDF">
-    <div style="font-size:18px;font-weight:600">Drop a document here, or click to choose one</div>
-    <div class="muted small" style="margin-top:6px">PDF, Markdown, Word (.docx), text, a LaTeX file, or a whole LaTeX project (drop the folder or a .zip). I'll map it into a learning path one part at a time, check what you already know, and tutor you to mastery.</div>
+    <div style="font-size:18px;font-weight:600">Drop a document here, or click to choose files</div>
+    <div class="muted small" style="margin-top:6px">One document (PDF, PowerPoint, Word, Markdown, text, or a LaTeX project as a folder or .zip), or <b>several files</b> for a fuller course: lecture slides, readings and exercise sheets. I'll map it into a learning path one part at a time, check what you already know, and tutor you to mastery.</div>
     <div style="margin-top:12px"><button id="folderBtn" type="button">Choose a LaTeX project folder…</button></div>
-    <input id="file" type="file" accept=".pdf,.md,.markdown,.txt,.tex,.zip,.docx" multiple hidden>
+    <input id="file" type="file" accept=".pdf,.md,.markdown,.txt,.tex,.zip,.docx,.pptx,.ppt" multiple hidden>
     <input id="folder" type="file" webkitdirectory hidden>
   </div>
+  <div id="builder" hidden></div>
   <div id="upstatus" class="small" style="margin-top:12px"></div>
   <div class="cards" id="cards"></div>
   <div class="costs" id="costs"></div>
@@ -292,7 +297,7 @@ mermaid.initialize({startOnLoad: false, theme: dark ? "dark" : "neutral", securi
 
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const PLAN = {claude_plan: "Claude plan", chatgpt_plan: "ChatGPT plan"};
+const PLAN = {claude_plan: "Claude plan", chatgpt_plan: "ChatGPT plan", openai_api: "OpenAI API key"};
 let BACKEND = "claude_api";   // who runs the model calls; set from /api/costs
 const costLabel = usd => PLAN[BACKEND] ? `On your ${PLAN[BACKEND]}` : `API spend: $${usd.toFixed(3)}`;
 let C = null, busy = false, localCards = [];   // localCards: "show progress" snapshots (not persisted)
@@ -365,10 +370,15 @@ async function renderScenes(root) {
 const diagram = code => code ? `<div class="diagram" data-code="${esc(code)}"><span class="spinner"></span></div>` : "";
 
 // ---------- home
-async function showHome() {
-  C = null; location.hash = "";
+async function showHome(welcome = false) {
+  C = null; if (location.hash) location.hash = "";
   $("#home").hidden = false; $("#course").hidden = true; $("#settings").hidden = true; $("#crumb").textContent = ""; $("#cost").textContent = "";
   const list = await api("/api/courses");
+  if (!list.length && !(await api("/api/costs")).setup_done) return showSettings(null, true);  // first launch
+  $("#welcome")?.remove();
+  if (welcome) $("#drop").insertAdjacentHTML("beforebegin", `<div id="welcome" class="found" style="margin-bottom:14px">
+    <b>Connected.</b> Step 2 of 2 · <b>Create your first course.</b> Drop one document, or several files at once (lecture slides,
+    readings, exercise sheets) and say what each one is. The first part is mapped right away (usually under a minute).</div>`);
   $("#cards").innerHTML = list.length ? `<h3 class="muted small" style="margin:0">YOUR COURSES</h3>` + list.map(c => `
     <div class="ccard" data-id="${c.id}" tabindex="0">
       <div style="flex:1"><div class="t">${esc(c.title)}</div><div class="muted small">${esc(c.filename)} · ${c.parts > 1 ? c.parts + " parts · " : ""}$${c.cost.toFixed(2)} spent${c.due ? ` · <b>${c.due} due for review</b>` : ""}</div>
@@ -380,7 +390,8 @@ async function showCosts(data) {
   const k = data || await api("/api/costs"), pct = k.budget ? Math.min(100, 100 * k.spent / k.budget) : 100;
   BACKEND = k.backend;
   $("#costs").innerHTML = `<h3 class="muted small" style="margin:0 0 8px">API COSTS · ${esc(k.month)}</h3>
-    ${PLAN[k.backend] ? `<div class="small" style="margin-bottom:10px">The tutor runs on your <b>${PLAN[k.backend]}</b>, so it doesn't cost per token. This budget only applies when you use an Anthropic API key (<a href="#settings">Settings</a>).</div>` : ""}
+    ${k.backend === "openai_api" ? `<div class="small" style="margin-bottom:10px">The tutor runs on your <b>OpenAI API key</b>. OpenAI bills that key directly; this page doesn't track or cap that spend, so set a limit in your OpenAI account.</div>`
+      : PLAN[k.backend] ? `<div class="small" style="margin-bottom:10px">The tutor runs on your <b>${PLAN[k.backend]}</b>, so it doesn't cost per token. This budget only applies when you use an Anthropic API key (<a href="#settings">Settings</a>).</div>` : ""}
     <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap"><b>$${k.spent.toFixed(2)}</b><span class="muted small">of</span>
       <label class="small">$<input id="budget" type="number" min="0" max="1000" step="1" value="${k.budget}"> monthly budget</label>
       <div class="bar" style="flex:1;min-width:120px"><i style="width:${pct}%;${k.warn ? "background:var(--warn)" : ""}"></i></div></div>
@@ -397,7 +408,7 @@ $("#cards").onclick = async e => {
   const card = e.target.closest(".ccard"); if (card) openCourse(card.dataset.id);
 };
 $("#cards").onkeydown = e => { if (e.key === "Enter" && e.target.closest(".ccard")) openCourse(e.target.closest(".ccard").dataset.id); };
-$("#brand").onclick = showHome;
+$("#brand").onclick = () => showHome();
 const drop = $("#drop");
 drop.onclick = e => { if (!e.target.closest("#folderBtn")) $("#file").click(); };
 $("#folderBtn").onclick = () => $("#folder").click();
@@ -409,7 +420,7 @@ drop.ondrop = async e => {
   e.preventDefault(); drop.classList.remove("over");
   const files = [];
   async function walk(entry, path) {   // dropped folders (LaTeX projects) keep their relative paths
-    if (entry.isFile) { const f = await new Promise(r => entry.file(r)); if (/\.(tex|md|txt|pdf|zip|docx|markdown)$/i.test(f.name)) files.push([f, path + f.name]); }
+    if (entry.isFile) { const f = await new Promise(r => entry.file(r)); if (/\.(tex|md|txt|pdf|zip|docx|pptx|ppt|markdown)$/i.test(f.name)) files.push([f, path + f.name]); }
     else if (entry.isDirectory) { const rd = entry.createReader(); let batch;
       while ((batch = await new Promise(r => rd.readEntries(r))).length) for (const x of batch) await walk(x, path + entry.name + "/"); }
   }
@@ -417,16 +428,53 @@ drop.ondrop = async e => {
   if (files.length) upload(files.map(([f, p]) => Object.assign(f, {rel: p})));
 };
 $("#file").onchange = e => e.target.files.length && upload([...e.target.files]);
-async function upload(list) {
-  const st = $("#upstatus"), name = list.length > 1 ? `${list.length} files` : list[0].name;
+// several files (no LaTeX project): say what each one is before building the course
+let build = null;
+const ROLES = {lecture: "Lecture", material: "Reading material", exercises: "Exercises"};
+const guessRole = n => /exerc|esercit|homework|\bhw|problem|sheet|assignment|tutorial|quiz|exam|esam|eserciz|practice/i.test(n) ? "exercises"
+  : /book|libro|textbook|handbook|notes|dispense|appunti|reading|chapter|capitolo|paper|survey/i.test(n) ? "material" : "lecture";
+function showBuilder(list) {
+  const fresh = !build;
+  build = (build || []).concat(list.map(f => ({f, role: guessRole(f.rel || f.name)})));
+  if (fresh) build.sort((a, b) => a.f.name.localeCompare(b.f.name, undefined, {numeric: true}));  // Lecture 2 before Lecture 10
+  const b = $("#builder"), keep = $("#bname")?.value; b.hidden = false;
+  b.innerHTML = `<div class="found" style="margin-top:14px;padding:16px 18px">
+    <h3 style="margin:0">Build a course from ${build.length} files</h3>
+    <div class="small muted" style="margin:4px 0 10px"><b>Lecture</b>: one part of the learning path each, in this order.
+      <b>Reading material</b>: textbooks or notes the tutor draws on; they stay open as optional parts (or become the path if there are no lectures).
+      <b>Exercises</b>: problem sheets to work through with hints, listed under <i>Your problems</i>.</div>
+    <label class="small">Course name <input id="bname" placeholder="optional, e.g. Machine Learning, spring term" style="width:60%"></label>
+    <ol class="blist">${build.map((x, i) => `<li><span class="bn" title="${esc(x.f.rel || x.f.name)}">${esc(x.f.name)}</span>
+      <span class="small muted">${x.f.size < 1e6 ? Math.ceil(x.f.size / 1e3) + " KB" : (x.f.size / 1e6).toFixed(1) + " MB"}</span>
+      <select data-role="${i}" aria-label="What is ${esc(x.f.name)}">${Object.entries(ROLES).map(([k, v]) => `<option value="${k}" ${x.role === k ? "selected" : ""}>${v}</option>`).join("")}</select>
+      <button data-up="${i}" ${i ? "" : "disabled"} aria-label="Move up">↑</button><button data-down="${i}" ${i < build.length - 1 ? "" : "disabled"} aria-label="Move down">↓</button>
+      <button data-rm="${i}" aria-label="Remove ${esc(x.f.name)}">✕</button></li>`).join("")}</ol>
+    <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="primary" id="bgo" ${build.some(x => x.role !== "exercises") ? "" : "disabled"}>Create course</button>
+      <button id="bmore">Add more files</button><button id="bcancel">Cancel</button>
+      ${build.some(x => x.role !== "exercises") ? "" : `<span class="small err">Add at least one lecture or reading.</span>`}</div></div>`;
+  b.querySelectorAll("[data-role]").forEach(el => el.onchange = () => { build[+el.dataset.role].role = el.value; showBuilder([]); });
+  b.querySelectorAll("[data-up]").forEach(el => el.onclick = () => { const i = +el.dataset.up; [build[i - 1], build[i]] = [build[i], build[i - 1]]; showBuilder([]); });
+  b.querySelectorAll("[data-down]").forEach(el => el.onclick = () => { const i = +el.dataset.down; [build[i + 1], build[i]] = [build[i], build[i + 1]]; showBuilder([]); });
+  b.querySelectorAll("[data-rm]").forEach(el => el.onclick = () => { build.splice(+el.dataset.rm, 1); build.length ? showBuilder([]) : closeBuilder(); });
+  $("#bmore").onclick = () => $("#file").click();
+  $("#bcancel").onclick = closeBuilder;
+  $("#bgo").onclick = () => upload(build.map(x => x.f), build.map(x => x.role), $("#bname").value.trim());
+  if (keep) $("#bname").value = keep;
+}
+function closeBuilder() { build = null; $("#builder").hidden = true; $("#builder").innerHTML = ""; $("#file").value = ""; }
+async function upload(list, roles = null, cname = "") {
   if (!list.length) return;
+  const project = list.some(f => /\.tex$/i.test(f.name)) || (list.length === 1 && /\.zip$/i.test(list[0].name));
+  if (!roles && (build || (list.length > 1 && !project))) return showBuilder(list);
+  const st = $("#upstatus"), name = cname || (list.length > 1 ? `${list.length} files` : list[0].name);
   st.innerHTML = `<span class="spinner"></span>Reading “${esc(name)}”, finding its structure and mapping the first part into a learning path… (usually 20-60 s)`;
   const fd = new FormData(); list.forEach(f => fd.append("files", f, f.rel || f.webkitRelativePath || f.name));
+  if (roles) { fd.append("roles", JSON.stringify(roles)); if (cname) fd.append("name", cname); $("#bgo").disabled = true; }
   try {
     const c = await api("/api/courses", {method: "POST", body: fd});
-    st.textContent = ""; $("#file").value = ""; $("#folder").value = "";
+    st.textContent = ""; $("#file").value = ""; $("#folder").value = ""; closeBuilder(); $("#welcome")?.remove();
     await openCourse(c.id, true);
-  } catch (e) { st.innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+  } catch (e) { st.innerHTML = `<span class="err">${esc(e.message)}</span>`; if ($("#bgo")) $("#bgo").disabled = false; }
 }
 
 // ---------- course
@@ -445,7 +493,7 @@ function render() {
   if (!$("#mapview").hidden) renderMap();
   // a part is being mapped in the background: poll until it's ready
   clearTimeout(poll);
-  if (C.chapters.some(ch => ch.status === "expanding")) poll = setTimeout(async () => {
+  if (C.chapters.some(ch => ch.status === "expanding") || (C.sheets || []).some(x => x.status === "reading")) poll = setTimeout(async () => {
     const id = C.id, before = C.chapter; const c = await api(`/api/courses/${id}`).catch(() => null);
     if (!c || C?.id !== id || busy) { if (C?.id === id) render(); return; }
     C = c; render(); if (C.chapter !== before) maybeStart();
@@ -469,7 +517,7 @@ function renderParts() {
     const st = ch.status === "expanding" ? `<span class="spinner"></span>mapping…` : ch.status === "error" ? `<span class="err" title="${esc(ch.error)}">failed – click to retry</span>`
       : ch.done ? "✓ passed" : ch.status === "ready" ? `${partProgress(ch)}%` : `not opened · ~$${ch.estimate.toFixed(2)} to map`;
     return `<div class="part ${ch.id === C.chapter ? "cur" : ""} ${ch.appendix ? "app" : ""}" data-part="${ch.id}" ${ch.id === C.chapter ? 'aria-current="true"' : 'tabindex="0" role="button"'} title="${esc(ch.summary || ch.title)}">
-      <div class="ph"><span class="pt">${esc(ch.name || ch.title)}${ch.appendix ? " (appendix)" : ""}</span><span class="pm">${st}</span></div>
+      <div class="ph"><span class="pt">${esc(ch.name || ch.title)}${ch.appendix ? (ch.role === "material" ? " (reading)" : " (appendix)") : ""}</span><span class="pm">${st}</span></div>
       ${ch.status === "ready" ? `<div class="bar"><i style="width:${partProgress(ch)}%"></i></div>` : ""}</div>`;
   }).join("")}<div class="small muted">Parts are mapped into topics only when you open them, so a long document never costs more than the parts you study.</div></div>`;
 }
@@ -493,11 +541,13 @@ const PSTATUS = {new: "not tried", attempted: "in progress", solved: "solved", "
 function renderProblems() {
   const ps = C.problems || [], on = C.stage === "problem";
   return `<div class="sec"><h3>Your problems</h3>
+    ${(C.sheets || []).filter(x => x.status !== "ready").map(x => `<div class="small" style="margin-bottom:6px">${x.status === "reading"
+      ? `<span class="spinner"></span>Reading exercises from ${esc(x.name)}…` : `<span class="err">Couldn't read ${esc(x.name)}: ${esc(x.error)}</span> <button class="linkbtn" data-sretry="${C.sheets.indexOf(x)}">Retry</button>`}</div>`).join("")}
     ${ps.length ? `<ul class="plist">${ps.map(p => `<li><button class="linkbtn" data-prob="${p.id}" ${busy || C.probe_on || C.phase === "final" ? "disabled" : ""}>${esc(p.title)}</button>
       <span class="small muted">${PSTATUS[p.status]}${C.sheet?.pid === p.id ? " · open" : ""}</span></li>`).join("")}</ul>` : ""}
     <button id="sheetBtn" ${busy || sheetBusy ? "disabled" : ""}>${sheetBusy ? `<span class="spinner"></span>Reading the sheet (up to a minute)…` : "Add a problem sheet"}</button>
     ${on ? `<button id="endProb">End problem</button>` : ""}
-    <input id="sheetIn" type="file" accept=".pdf,.md,.markdown,.txt,.tex,.docx" hidden>
+    <input id="sheetIn" type="file" accept=".pdf,.md,.markdown,.txt,.docx,.pptx" hidden>
     <div class="small muted" style="margin-top:6px">${sheetErr ? `<span class="err">${esc(sheetErr)}</span> ` : ""}Upload exercises from your course (PDF, Word, text). Work through them here with hints instead of answers.</div></div>`;
 }
 let sheetBusy = false, sheetErr = "";
@@ -548,10 +598,11 @@ function renderSide() {
     try {
       const r = await fetch(`/api/courses/${C.id}/problems`, {method: "POST", body: fd});
       const j = await r.json(); if (!r.ok) throw new Error(j.detail || r.statusText);
-      C = j; sheetErr = j.sheet_note || "";
+      C = j; sheetErr = "";
     } catch (err) { sheetErr = err.message; }
     sheetBusy = false; render();
   });
+  document.querySelectorAll("[data-sretry]").forEach(b => b.onclick = async () => { C = await post(`/api/courses/${C.id}/sheets/${b.dataset.sretry}/retry`, {}); render(); });
   $("#endProb")?.addEventListener("click", async () => { C = await post(`/api/courses/${C.id}/turn`, {command: "end problem"}); render(); });
   document.querySelectorAll("[data-prob]").forEach(b => b.onclick = async () => {
     showTab("stage"); C = await post(`/api/courses/${C.id}/turn`, {command: "problem", focus: b.dataset.prob}); fresh = true; render();
@@ -1040,20 +1091,30 @@ const PROVIDERS = [
   ["claude_api", "Anthropic API key", "Pay per use from your Anthropic Console account. The monthly budget on the home page applies.", null],
   ["claude_plan", "Claude plan (Pro / Max)", "Uses your Claude subscription through Claude Code. No per-use bill; counts towards your plan's limits.", "npm install -g @anthropic-ai/claude-code"],
   ["chatgpt_plan", "ChatGPT plan (Plus / Pro)", "Uses your ChatGPT subscription through the Codex CLI. No per-use bill; counts towards your plan's limits.", "npm install -g @openai/codex"],
+  ["openai_api", "OpenAI API key", "Pay per use from your OpenAI account, through the Codex CLI (kept separate from any ChatGPT sign-in). This app doesn't track that spend.", "npm install -g @openai/codex"],
 ];
 let settingsPoll = null;
-async function showSettings(data) {
-  C = null; if (location.hash !== "#settings") history.pushState(null, "", "#settings");
+async function showSettings(data, onboard = false) {
+  C = null; if (!onboard && location.hash !== "#settings") history.pushState(null, "", "#settings");
   $("#home").hidden = true; $("#course").hidden = true; $("#settings").hidden = false;
-  $("#crumb").textContent = "Settings"; $("#cost").textContent = "";
+  $("#crumb").textContent = onboard ? "Getting started" : "Settings"; $("#cost").textContent = "";
   if (!data) $("#settings").innerHTML = `<h2 style="margin:0">Who runs the tutor</h2><div class="muted small" style="margin-top:8px"><span class="spinner"></span> Checking your connections…</div>`;
-  const k = data || await api("/api/settings");
+  let k = data || await api("/api/settings");
+  if (onboard && !data && !k.setup_done) {  // first launch: pick the best thing already on this computer
+    const best = ["claude_plan", "chatgpt_plan", "claude_api", "openai_api"].find(id => k.connections[id].ready);
+    if (best && best !== k.backend) k = await post("/api/settings", {backend: best});
+  }
   const pick = (role, cur) => k.codex_models.length
     ? `<select data-role="${role}" aria-label="${role === "strong" ? "Model for tutoring and maps" : "Model for slides and quick answers"}">${[...new Set([cur, ...k.codex_models.map(m => m.id)])].map(id => {
         const m = k.codex_models.find(x => x.id === id);
         return `<option value="${esc(id)}" ${id === cur ? "selected" : ""}>${esc(id)}${m ? " — " + esc(m.about) : ""}</option>`; }).join("")}</select>`
     : `<input data-role="${role}" value="${esc(cur)}">`;
-  $("#settings").innerHTML = `<h2 style="margin:0">Who runs the tutor</h2>
+  const found = PROVIDERS.filter(([id]) => k.connections[id].ready).map(([id, name]) => name);
+  $("#settings").innerHTML = (onboard ? `<h2 style="margin:0">Welcome to Help Me Learn</h2>
+    <div class="muted" style="margin-top:4px">Step 1 of 2 · <b>Connect an AI</b>. It writes the slides, asks the questions and checks your answers. Step 2 is your first course.</div>
+    <div class="found small">${found.length ? `Found on this computer: <b>${found.map(esc).join("</b>, <b>")}</b>. ${PROVIDERS.find(p => p[0] === k.backend)[1]} is selected; pick another below if you prefer.`
+      : "No Claude or ChatGPT sign-in found on this computer. Connect one below, or paste an API key."}</div>` : "") +
+    `<h2 style="margin:${onboard ? "20px" : "0"} 0 0">Who runs the tutor</h2>
     <div class="muted small" style="margin-top:4px">Pick one. Your courses, progress and reviews stay the same whichever you use.</div>
     ${PROVIDERS.map(([id, name, about, install]) => { const c = k.connections[id]; return `
     <label class="prov ${k.backend === id ? "on" : ""}">
@@ -1064,35 +1125,51 @@ async function showSettings(data) {
         ${id === "claude_api" ? `<div class="row"><input type="password" id="apikey" aria-label="Anthropic API key" placeholder="${c.ready ? "Replace the saved key (sk-ant-…)" : "Paste your key (sk-ant-…)"}" autocomplete="off">
           <button type="button" id="saveKey">Save key</button>${c.ready ? `<button type="button" id="dropKey">Remove</button>` : ""}</div>
           <div class="small muted">Uses Sonnet for tutoring and Haiku for slides. Stored only in key.txt on this computer.</div>` : ""}
+        ${id === "openai_api" && c.installed !== false ? `<div class="row"><input type="password" id="oaikey" aria-label="OpenAI API key" placeholder="${c.ready ? "Replace the saved key (sk-…)" : "Paste your key (sk-…)"}" autocomplete="off">
+          <button type="button" id="saveOai">Save key</button>${c.ready ? `<button type="button" id="dropOai">Remove</button>` : ""}</div>
+          <div class="small muted">Uses the same two models as the ChatGPT plan. Stored only in this app's data folder.</div>` : ""}
         ${id !== "claude_api" && c.installed === false ? `<div class="small">Install it first, in Terminal: <code>${install}</code></div>` : ""}
-        ${id !== "claude_api" && c.installed !== false && !c.ready ? `<div class="row"><button type="button" class="primary" data-connect="${id}">Connect</button>
+        ${!id.endsWith("_api") && c.installed !== false && !c.ready ? `<div class="row"><button type="button" class="primary" data-connect="${id}">Connect</button>
           <span class="small muted">Opens the sign-in page in your browser.</span></div>` : ""}
         ${id === "claude_plan" ? `<div class="small muted">Sonnet tutors, Haiku makes slides, as with the API key.</div>` : ""}
-        ${id === "chatgpt_plan" ? `<div class="row small"><span>Tutoring and maps</span>${pick("strong", k.openai_models.strong)}</div>
+        ${id === k.backend && ["chatgpt_plan", "openai_api"].includes(id) ? `<div class="row small"><span>Tutoring and maps</span>${pick("strong", k.openai_models.strong)}</div>
           <div class="row small"><span>Slides and quick answers</span>${pick("fast", k.openai_models.fast)}</div>` : ""}
       </div></label>`; }).join("")}
+    ${onboard ? `<div style="margin-top:18px;display:flex;gap:10px;align-items:center;flex-wrap:wrap"><button class="primary" id="obTest" ${k.connections[k.backend]?.ready ? "" : "disabled"}>Test the connection and continue →</button>
+      <span id="obMsg" class="small muted">Sends one tiny question (what is 7 × 6?) to check it really works.</span></div>` : `
     <h2 style="margin:28px 0 0">Listening</h2>
     <div class="muted small" style="margin-top:4px">Explanations are read aloud by Kokoro, a voice model running on this Mac. Nothing is sent anywhere, and it's free.</div>
     <div class="prov" style="grid-template-columns:1fr"><div class="body" id="ttsbox"></div></div>
     <div id="setmsg" class="small" style="margin-top:10px"></div>
-    <div style="margin-top:16px"><button type="button" id="setDone">Done</button></div>`;
-  const msg = (t, bad) => { $("#setmsg").innerHTML = t ? `<span style="color:var(${bad ? "--bad" : "--good"})">${esc(t)}</span>` : ""; };
-  const save = async body => { try { const r = await post("/api/settings", body); BACKEND = r.backend; showSettings(r); return r; } catch (e) { msg(e.message, true); } };
-  $("#setDone").onclick = showHome; renderTTS();
+    <div style="margin-top:16px"><button type="button" id="setDone">Done</button></div>`}`;
+  const msg = (t, bad) => { const el = $("#setmsg") || $("#obMsg"); el.innerHTML = t ? `<span style="color:var(${bad ? "--bad" : "--good"})">${esc(t)}</span>` : ""; };
+  const save = async body => { try { const r = await post("/api/settings", body); BACKEND = r.backend; showSettings(r, onboard); return r; } catch (e) { msg(e.message, true); } };
+  if (onboard) $("#obTest").onclick = async () => {
+    $("#obTest").disabled = true; $("#obMsg").innerHTML = `<span class="spinner"></span>Asking ${esc(PROVIDERS.find(p => p[0] === k.backend)[1])} a test question…`;
+    try {
+      const r = await post("/api/settings/test", {});
+      if (!r.ok) throw new Error("It answered, but not correctly. Try again, or pick another option.");
+      showHome(true);
+    } catch (e) { $("#obTest").disabled = false; $("#obMsg").innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+  };
+  else { $("#setDone").onclick = () => showHome(); renderTTS(); }
   $("#settings").querySelectorAll("input[name=prov]").forEach(r => r.onchange = () => save({backend: r.value}));
   $("#settings").querySelectorAll("[data-role]").forEach(el => el.onchange = () =>
     save({openai_models: Object.fromEntries([...$("#settings").querySelectorAll("[data-role]")].map(x => [x.dataset.role, x.value.trim()]))}));
-  if ($("#saveKey")) $("#saveKey").onclick = () => save({api_key: $("#apikey").value});
+  if ($("#saveKey")) $("#saveKey").onclick = async () => { const r = await save({api_key: $("#apikey").value}); if (r?.connections.claude_api.ready) save({backend: "claude_api"}); };
   if ($("#dropKey")) $("#dropKey").onclick = () => confirm("Remove the saved API key?") && save({api_key: ""});
+  if ($("#saveOai")) $("#saveOai").onclick = async () => { const r = await save({openai_key: $("#oaikey").value}); if (r?.connections.openai_api.ready) save({backend: "openai_api"}); };
+  if ($("#dropOai")) $("#dropOai").onclick = () => confirm("Remove the saved OpenAI key?") && save({openai_key: ""});
   $("#settings").querySelectorAll("[data-connect]").forEach(b => b.onclick = async e => {
     e.preventDefault();
     try { await post("/api/settings/connect/" + b.dataset.connect, {}); } catch (err) { return msg(err.message, true); }
     msg("Finish signing in in the browser tab that just opened. This page updates when you're connected.");
     clearInterval(settingsPoll); const want = b.dataset.connect, t0 = Date.now();
     settingsPoll = setInterval(async () => {
-      if ($("#settings").hidden || Date.now() - t0 > 600000) return clearInterval(settingsPoll);
+      if ($("#settings").hidden || Date.now() - t0 > 600000) return clearInterval(settingsPoll);  // ponytail: 10 min of 3 s polls
       const r = await api("/api/settings");
-      if (r.connections[want].ready) { clearInterval(settingsPoll); await showSettings(r); msg("Connected."); }
+      if (r.connections[want].ready) { clearInterval(settingsPoll); if (onboard) r.backend = (await post("/api/settings", {backend: want})).backend;
+        await showSettings(r, onboard); msg("Connected."); }
     }, 3000);
   });
 }
@@ -1126,7 +1203,7 @@ $("#settingsBtn").onclick = () => showSettings();
 const route = () => {
   const id = location.hash.slice(1);
   if (id === "settings") return showSettings();
-  if (id && id !== C?.id) openCourse(id).catch(showHome); else if (!id && (C || !$("#settings").hidden)) showHome();
+  if (id && id !== C?.id) openCourse(id).catch(() => showHome()); else if (!id && (C || !$("#settings").hidden)) showHome();
 };
 api("/api/costs").then(k => { BACKEND = k.backend; if (C) $("#cost").textContent = costLabel(C.cost); }).catch(() => {});
 location.hash.length > 1 ? route() : showHome();

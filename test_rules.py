@@ -267,7 +267,7 @@ def closed(sc):
             assert sc["additionalProperties"] is False and set(sc["required"]) == set(sc["properties"])
         for v in sc.values(): closed(v)
     elif isinstance(sc, list): [closed(x) for x in sc]
-for M in (app.Deck, app.TutorTurn, app.PartMap, app.Lesson, app.Answer, app.Probe, app.Demo, app.Sheet): closed(app.strict_schema(M.model_json_schema()))
+for M in (app.Deck, app.TutorTurn, app.PartMap, app.Lesson, app.Answer, app.Probe, app.Demo, app.Sheet, app.Links, app.Ping): closed(app.strict_schema(M.model_json_schema()))
 assert "title" in app.strict_schema(app.Deck.model_json_schema())["$defs"]["Slide"]["properties"]
 
 # demos: the no-network policy comes before any script, whatever the model wrote
@@ -311,4 +311,40 @@ q = {"sid": "s2", "kind": "recall", "review": False}; c2["pending"] = q
 app.start_problem(c2, "p1"); n = len(c2["chat"])
 assert c2["sheet"]["was_pending"] == q
 app.call, app.load_doc, app.related = real
+
+# several files -> one course: each lecture one part, pages offset into the merged PDF, reading outside the path
+import io, zipfile, pymupdf, ingest
+def pdf(*pages):
+    d = pymupdf.open()
+    for t in pages: d.new_page().insert_text((50, 80), t, fontsize=11)
+    return d.tobytes()
+def pptx(slides, order):
+    b = io.BytesIO(); z = zipfile.ZipFile(b, "w")
+    P = 'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"'
+    R = 'xmlns="http://schemas.openxmlformats.org/package/2006/relationships"'
+    z.writestr("ppt/presentation.xml", f'<p:presentation {P}><p:sldIdLst>' + "".join(f'<p:sldId id="{256+i}" r:id="rId{i}"/>' for i in order) + '</p:sldIdLst></p:presentation>')
+    z.writestr("ppt/_rels/presentation.xml.rels", f'<Relationships {R}>' + "".join(f'<Relationship Id="rId{i}" Target="slides/slide{i}.xml"/>' for i in range(1, len(slides) + 1)) + '</Relationships>')
+    for i, (title, body, note) in enumerate(slides, 1):
+        sp = lambda ph, t: f'<p:sp><p:nvSpPr><p:nvPr>{ph}</p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>{t}</a:t></a:r></a:p></p:txBody></p:sp>'
+        z.writestr(f"ppt/slides/slide{i}.xml", f'<p:sld {P}><p:cSld><p:spTree>{sp(chr(60) + "p:ph type=" + chr(34) + "title" + chr(34) + "/>", title)}{sp("", body)}</p:spTree></p:cSld></p:sld>')
+        z.writestr(f"ppt/slides/_rels/slide{i}.xml.rels", f'<Relationships {R}><Relationship Id="rId9" Target="../notesSlides/notesSlide{i}.xml"/></Relationships>')
+        z.writestr(f"ppt/notesSlides/notesSlide{i}.xml", f'<p:notes {P}><p:cSld><p:spTree>{sp("", note)}</p:spTree></p:cSld></p:notes>')
+    z.close(); return b.getvalue()
+deck = pptx([("Alpha", "first body", "say alpha"), ("Beta", "second body", "say beta")], order=[2, 1])
+md = ingest.pptx_markdown(deck)
+assert md.index("Slide 1: Beta") < md.index("Slide 2: Alpha") and "Speaker notes: say beta" in md, "deck order, not file numbering"
+doc, merged = ingest.combine([("L1.pdf", pdf("one a", "one b"), "lecture"), ("L2.pptx", deck, "lecture"),
+                              ("L3.pdf", pdf("three"), "lecture"), ("book.md", b"# A\n" + b"x " * 9000 + b"\n# B\n" + b"y " * 9000, "material")])
+lec = [ch for ch in doc["chapters"] if ch["role"] == "lecture"]
+assert len(lec) == 3 and not any(ch["appendix"] for ch in lec), "two short lectures are two parts, not merged"
+assert all(ch["appendix"] for ch in doc["chapters"] if ch["role"] == "material"), "reading sits outside the path"
+assert len({ch["id"] for ch in doc["chapters"]}) == len(doc["chapters"]) and len({s["id"] for s in doc["sections"]}) == len(doc["sections"])
+l3 = [s for s in doc["sections"] if s["chapter"] == lec[2]["id"]]
+assert l3[0]["pages"] == [3] and "[Page 3]" in l3[0]["text"] and "three" in l3[0]["text"], "page offset into the merged PDF"
+assert pymupdf.open(stream=merged, filetype="pdf").page_count == 3 and len(doc["pages"]) == 3
+assert any("say alpha" in s["text"] for s in doc["sections"]), "pptx sections keep their text (no page refresh)"
+doc2, _ = ingest.combine([("book.md", b"# A\n" + b"x " * 9000 + b"\n# B\n" + b"y " * 9000, "material")])
+assert not any(ch["appendix"] for ch in doc2["chapters"]), "no lectures: the reading is the path"
+parts = app.chunks(("para " * 400 + "\n\n") * 70)  # ~140k chars
+assert len(parts) == 3 and all(len(x) <= 50_000 for x in parts) and "".join(parts) == ("para " * 400 + "\n\n") * 70, "sheet pieces cover it all"
 print("all rule checks passed")

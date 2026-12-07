@@ -20,6 +20,15 @@ The first run installs anything missing:
 
 It then opens http://127.0.0.1:8765.
 
+**First launch.** A two-step setup:
+1. **Connect an AI.** It checks this computer for a Claude plan (Claude Code) and a ChatGPT plan (Codex CLI),
+   picks the first one it finds, and lets you switch or paste an API key instead. **Test the connection and
+   continue** sends one tiny question to make sure calls really work.
+2. **Create your first course** (see "What you can upload").
+
+To try the first launch without touching your data: `HML_DATA=/some/empty/folder HML_PORT=8766 ./run.sh`
+(the key file then lives in that folder too).
+
 **Who runs the tutor.** Pick it under **Settings** (top right). Your courses and progress stay the same
 whichever you use.
 - **Anthropic API key.** Paste it there; it is saved to `key.txt`. Billed per token, with the monthly budget
@@ -28,6 +37,9 @@ whichever you use.
   per-token bill; uses your plan's limits.
 - **ChatGPT plan (Plus/Pro).** Runs through the Codex CLI (`codex`) logged in with ChatGPT. You pick a model
   for tutoring and maps and a faster one for slides and quick answers (defaults `gpt-6.2-sol`, `gpt-6-luna`).
+- **OpenAI API key.** Also through the Codex CLI, but in a private Codex home inside `data/codex`, so a ChatGPT
+  sign-in elsewhere on the computer is untouched. Same two models. Billed by OpenAI to the key: this app
+  doesn't track or cap that spend, so set a limit in your OpenAI account. Not yet tested with a real key.
 
 **Connect** starts the CLI's own sign-in in your browser. If a CLI is missing, the page shows the install
 command. Plan calls are logged with their tokens at $0 and don't count towards the budget. Each one starts
@@ -44,7 +56,16 @@ CLI for personal use; products for other people need an API key.
   - Comments are stripped.
   - `\newcommand`s from the preamble are passed to the formula renderer, so your own macros display correctly.
   - `\ref` → `\label` links are kept as a graph between sections.
+- **PowerPoint (.pptx).** Slide text and speaker notes, in presentation order (images aren't read; export to PDF
+  if the slides are mostly pictures). Old `.ppt` files aren't supported.
 - **Markdown**, **Word (.docx)** (converted with pandoc), plain text.
+- **Several files at once** for a fuller course: choose or drop them together, then say what each one is:
+  - **Lecture**: one part of the learning path each, in the order you set (sorted by name to start with).
+  - **Reading material** (textbook, notes): optional parts outside the path; the tutor also pulls passages
+    from them when they're relevant. With no lectures, the reading is the path.
+  - **Exercises**: problem sheets, read in the background into **Your problems** and linked to topics as each
+    part gets mapped.
+  PDFs are merged into one file, so page references and OCR keep working.
 
 ## Reading: one part at a time
 
@@ -195,8 +216,8 @@ The model writes the questions and grades the answers, but the level rules live 
   a nudge, never the solution; **Hint** gives a bigger push; **Just tell me** shows the full worked
   solution. If the sheet has its own solutions, the tutor follows them but never shows them unasked
   (they stay on the server). Each problem is linked to the course topics it exercises, and only
-  topics you've already been taught are graded. Scanned sheets aren't read; only the first ~30
-  pages of a sheet are.
+  topics you've already been taught are graded. Scanned sheets aren't read; long sheets are read in
+  pieces.
 - **Final assessment, per part.** Once every topic of a part reaches the target, you get one
   question per topic plus an integrative problem. A miss lowers that topic and sends you back
   to the loop.
@@ -243,7 +264,7 @@ without calling the API.
 
 - Built for one person on one machine: no accounts, and the server listens on localhost only.
 - OvisOCR2 has not been tested on handwriting or multi-column papers.
-- PowerPoint isn't supported.
+- PowerPoint: text and notes only, no pictures; `.ppt` isn't supported.
 
 ## License
 

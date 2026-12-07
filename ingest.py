@@ -8,6 +8,7 @@ doc = {kind, title, pages: [{text, needs_ocr, ocr}] (PDF only), sections: [...],
 Reading is localized: the tutor expands one chapter at a time and retrieves passages with BM25 (`Index`).
 """
 import io, math, re, subprocess, zipfile
+import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path, PurePosixPath
 
@@ -16,7 +17,7 @@ import pymupdf
 SKIP_TITLES = re.compile(r"^(table of )?contents$|^indice|acknowledg|ringraziament|^bibliograph|^references$|"
                          r"^index$|^list of (figures|tables|symbols|abbreviations)|^notation$|^declaration", re.I)
 MIN_BRANCH, MAX_BRANCH, SMALL_DOC = 12_000, 150_000, 30_000   # chars
-TEXT_EXT = {".md", ".markdown", ".txt", ".tex", ".docx"}
+TEXT_EXT = {".md", ".markdown", ".txt", ".tex", ".docx", ".pptx"}
 MAX_UNZIPPED = 200_000_000
 
 
@@ -33,18 +34,98 @@ def parse(files: dict[str, bytes]) -> dict:
         return finish(parse_latex(files))
     if len(pdfs) == 1 and len(files) == 1:
         return finish(parse_pdf(files[pdfs[0]]))
-    if len(files) == 1:
-        name, data = next(iter(files.items()))
-        ext = PurePosixPath(name).suffix.lower()
-        if ext == ".docx":
-            md = subprocess.run(["pandoc", "-f", "docx", "-t", "gfm", "--wrap=none"], input=data,
-                                capture_output=True, check=True).stdout.decode()
-            return finish(parse_markdown(md, PurePosixPath(name).stem))
-        if ext in (".md", ".markdown"):
-            return finish(parse_markdown(data.decode("utf-8", "replace"), PurePosixPath(name).stem))
-        if ext == ".txt":
-            return finish(parse_markdown(data.decode("utf-8", "replace"), PurePosixPath(name).stem, plain=True))
-    raise ValueError("Upload one PDF, Markdown, Word (.docx) or text file, or a LaTeX project (.tex files or a .zip).")
+    if len(files) == 1 and (d := parse_one(*next(iter(files.items())))): return finish(d)
+    raise ValueError("Upload one PDF, PowerPoint, Markdown, Word (.docx) or text file, or a LaTeX project (.tex files or a .zip).")
+
+
+def parse_one(name: str, data: bytes) -> dict | None:
+    """One standalone file, before finish(); None if the type isn't readable on its own."""
+    ext, stem = PurePosixPath(name).suffix.lower(), PurePosixPath(name).stem
+    if ext == ".pdf": return parse_pdf(data)
+    if ext == ".ppt": raise ValueError(f"{name}: old PowerPoint (.ppt) files can't be read; save it as .pptx or PDF.")
+    if ext == ".pptx": return parse_markdown(pptx_markdown(data), stem)
+    if ext == ".docx":
+        md = subprocess.run(["pandoc", "-f", "docx", "-t", "gfm", "--wrap=none"], input=data,
+                            capture_output=True, check=True).stdout.decode()
+        return parse_markdown(md, stem)
+    if ext in (".md", ".markdown"): return parse_markdown(data.decode("utf-8", "replace"), stem)
+    if ext == ".txt": return parse_markdown(data.decode("utf-8", "replace"), stem, plain=True)
+    return None
+
+
+NS = {"p": "http://schemas.openxmlformats.org/presentationml/2006/main",
+      "a": "http://schemas.openxmlformats.org/drawingml/2006/main",
+      "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+      "rel": "http://schemas.openxmlformats.org/package/2006/relationships"}
+
+
+def pptx_markdown(data: bytes) -> str:
+    """Slides in presentation order -> '## Slide n: title' + text + speaker notes. Stdlib only: a .pptx is zipped XML."""
+    z = zipfile.ZipFile(io.BytesIO(data))
+    rels = lambda path: {r.get("Id"): r.get("Target") for r in ET.fromstring(z.read(path)).findall("rel:Relationship", NS)}
+    pres = ET.fromstring(z.read("ppt/presentation.xml")); prels = rels("ppt/_rels/presentation.xml.rels")
+    out = []
+    for n, sld in enumerate(pres.findall("p:sldIdLst/p:sldId", NS), 1):
+        path = "ppt/" + prels[sld.get(f"{{{NS['r']}}}id")].lstrip("/").removeprefix("ppt/")
+        root, title, body = ET.fromstring(z.read(path)), "", []
+        for sp in root.iter(f"{{{NS['p']}}}sp"):
+            ph = sp.find(".//p:nvPr/p:ph", NS)
+            paras = ["".join(t.text or "" for t in para.iter(f"{{{NS['a']}}}t")).strip() for para in sp.iter(f"{{{NS['a']}}}p")]
+            paras = [x for x in paras if x]
+            if ph is not None and ph.get("type") in ("title", "ctrTitle") and not title: title = " ".join(paras)
+            else: body += paras
+        notes = []
+        rp = path.replace("slides/", "slides/_rels/") + ".rels"
+        if rp in z.namelist():
+            for tgt in rels(rp).values():
+                if "notesSlide" in tgt:
+                    nr = ET.fromstring(z.read("ppt/" + tgt.replace("../", "")))
+                    notes = [x for x in ("".join(t.text or "" for t in para.iter(f"{{{NS['a']}}}t")).strip()
+                                         for para in nr.iter(f"{{{NS['a']}}}p")) if x and not x.isdigit()]
+        out.append(f"## Slide {n}: {title or (body[0][:60] if body else 'untitled')}\n\n" + "\n".join(body) +
+                   (("\n\nSpeaker notes: " + " ".join(notes)) if notes else ""))
+    if not out: raise ValueError("No slides found in this PowerPoint file.")
+    return "\n\n".join(out)
+
+
+def combine(items: list[tuple[str, bytes, str]]) -> tuple[dict, bytes | None]:
+    """Several files -> one course. role 'lecture': the file is one part, in the order given. 'material': reading
+    (its own parts; optional, outside the path, when there are lectures). Returns the doc and the merged PDF (if any)."""
+    lectures = any(r == "lecture" for _, _, r in items)
+    out = {"kind": "text", "title": "", "pages": [], "macros": {}, "sections": [], "chapters": [], "edges": []}
+    merged = pymupdf.open()
+    for name, data, role in items:
+        d = parse_one(name, data)
+        if d is None: raise ValueError(f"{name}: can't read this type here (LaTeX projects go in on their own).")
+        if role == "material": d = finish(d)  # a long reading keeps its own parts; tiny ones are merged
+        off = len(out["pages"])
+        if d["kind"] == "pdf":
+            out["kind"] = "pdf"; out["pages"] += d["pages"]
+            with pymupdf.open(stream=data, filetype="pdf") as src: merged.insert_pdf(src)
+        ids = {}
+        for s in d["sections"]:
+            ids[s["id"]] = f"x{len(out['sections']) + 1}"
+            out["sections"].append({**s, "id": ids[s["id"]], "pages": [p + off for p in s["pages"]],
+                                    "figure_pages": [p + off for p in s["figure_pages"]]})
+        stem = PurePosixPath(name).stem
+        chs = [{"title": stem,  # slide exports often carry junk metadata titles; mapping names the part anyway
+                "section_ids": [i for ch in d["chapters"] for i in ch["section_ids"]], "appendix": False}] \
+            if role == "lecture" else d["chapters"]
+        for ch in chs:
+            cid = f"c{len(out['chapters']) + 1}"
+            sids = [ids[i] for i in ch["section_ids"]]
+            for s in out["sections"]:
+                if s["id"] in sids: s["chapter"] = cid
+            out["chapters"].append({"id": cid, "title": ch["title"], "section_ids": sids, "role": role, "file": name,
+                                    "appendix": ch["appendix"] or (role == "material" and lectures)})
+    if not out["chapters"]: raise ValueError("Add at least one lecture or reading.")
+    refresh_pdf_text(out)  # page markers now use the merged page numbers
+    secs = {s["id"]: s for s in out["sections"]}
+    for ch in out["chapters"]: ch["chars"] = sum(len(secs[i]["text"]) for i in ch["section_ids"])
+    order = [i for ch in out["chapters"] for i in ch["section_ids"]]
+    out["edges"] = [[a, b, "next"] for a, b in zip(order, order[1:])]
+    out["title"] = out["chapters"][0]["title"]
+    return out, (merged.tobytes() if len(merged) else None)
 
 
 def unzip(data: bytes) -> dict[str, bytes]:
@@ -116,7 +197,7 @@ def parse_pdf(data: bytes) -> dict:
 
 def refresh_pdf_text(doc, chapter_id=None):
     for s in doc["sections"]:
-        if chapter_id is None or s["chapter"] == chapter_id:
+        if s["pages"] and (chapter_id is None or s["chapter"] == chapter_id):  # text files have no pages
             s["text"] = "\n".join(f"[Page {p}]\n{doc['pages'][p - 1]['text']}" for p in s["pages"])
 
 
